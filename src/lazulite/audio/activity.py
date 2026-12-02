@@ -94,22 +94,20 @@ def main_vocal_audio(audio: AudioBuffer) -> AudioBuffer:
 def build_activity_profile(audio: AudioBuffer, *, config: VocalConfig = VocalConfig()):
     main = (main_vocal_audio(audio).samples[0] if config.center_bias
             else np.sqrt(np.mean(audio.samples ** 2, axis=0)))
-    mid = audio.samples.mean(axis=0)
-    stereo = audio.samples.shape[0] == 2
-    side = (audio.samples[0] - audio.samples[1]) / 2 if stereo else np.zeros_like(mid)
     rms = _rms(main, config.frame_length, config.hop_length)
     db = _db(rms, max(float(rms.max()), 1e-6))
     floor, ceiling = np.percentile(db, (5, 95))
     energy = np.clip((db - floor) / max(ceiling - floor, 1), 0, 1)
-    mid_rms = _rms(mid, config.frame_length, config.hop_length)
-    side_rms = _rms(np.abs(side), config.frame_length, config.hop_length)
-    ratio = mid_rms / (mid_rms + side_rms + 1e-8)
-    low, high = np.percentile(ratio, (10, 90))
-    center = (
-        np.clip((ratio - low) / max(high - low, 1e-3), 0, 1)
-        if stereo and config.center_bias
-        else np.ones_like(ratio)
-    )
+    if audio.samples.shape[0] == 2 and config.center_bias:
+        mid = audio.samples.mean(axis=0)
+        side = (audio.samples[0] - audio.samples[1]) / 2
+        mid_rms = _rms(mid, config.frame_length, config.hop_length)
+        side_rms = _rms(np.abs(side), config.frame_length, config.hop_length)
+        ratio = mid_rms / (mid_rms + side_rms + 1e-8)
+        low, high = np.percentile(ratio, (10, 90))
+        center = np.clip((ratio - low) / max(high - low, 1e-3), 0, 1)
+    else:
+        center = np.ones_like(rms)
     frames = lambda seconds: max(
         round(seconds * audio.sample_rate / config.hop_length), 1
     )
@@ -140,17 +138,21 @@ def vocal_evidence(
     *,
     reference: AudioBuffer | None = None,
     config: VocalConfig = VocalConfig(),
+    profile: dict[str, np.ndarray] | None = None,
 ):
-    main = (main_vocal_audio(audio).samples[0] if config.center_bias
-            else np.sqrt(np.mean(audio.samples ** 2, axis=0)))
-    if not main.size:
+    if not audio.samples.shape[1]:
         return False, 0.0
     ref = (
         1.0
         if reference is None
         else max(float(np.max(np.abs(reference.samples.mean(axis=0)))), 1e-6)
     )
-    rms = _rms(main, 2048, 512)
+    if profile is not None and config.frame_length == 2048 and 512 % config.hop_length == 0:
+        rms = profile["main_rms"][::512 // config.hop_length]
+    else:
+        main = (main_vocal_audio(audio).samples[0] if config.center_bias
+                else np.sqrt(np.mean(audio.samples ** 2, axis=0)))
+        rms = _rms(main, 2048, 512)
     voiced_seconds = float(
         np.count_nonzero(_db(rms, ref) > config.vocal_db_threshold)
         * 512
@@ -286,7 +288,7 @@ def analyze_vocals(
         return VocalAnalysis(audio.source_id, (), ("no_vocal_evidence",), False, 0.0)
     if profile is None:
         profile = build_activity_profile(audio, config=config)
-    active, voiced_seconds = vocal_evidence(audio, reference=reference, config=config)
+    active, voiced_seconds = vocal_evidence(audio, reference=reference, config=config, profile=profile)
     activity, split = profile["activity"], profile["split_activity"]
     segments = []
     for section, (start, end) in enumerate(
