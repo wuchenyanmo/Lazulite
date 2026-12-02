@@ -8,6 +8,7 @@ from lazulite.models.audio import AudioBuffer, VocalAnalysis, VocalSegment
 
 @dataclass(frozen=True, slots=True)
 class VocalConfig:
+    center_bias: bool = True
     frame_length: int = 2048
     hop_length: int = 256
     smoothing_seconds: float = 0.10
@@ -91,7 +92,8 @@ def main_vocal_audio(audio: AudioBuffer) -> AudioBuffer:
 
 
 def build_activity_profile(audio: AudioBuffer, *, config: VocalConfig = VocalConfig()):
-    main = main_vocal_audio(audio).samples[0]
+    main = (main_vocal_audio(audio).samples[0] if config.center_bias
+            else np.sqrt(np.mean(audio.samples ** 2, axis=0)))
     mid = audio.samples.mean(axis=0)
     stereo = audio.samples.shape[0] == 2
     side = (audio.samples[0] - audio.samples[1]) / 2 if stereo else np.zeros_like(mid)
@@ -105,7 +107,7 @@ def build_activity_profile(audio: AudioBuffer, *, config: VocalConfig = VocalCon
     low, high = np.percentile(ratio, (10, 90))
     center = (
         np.clip((ratio - low) / max(high - low, 1e-3), 0, 1)
-        if stereo
+        if stereo and config.center_bias
         else np.ones_like(ratio)
     )
     frames = lambda seconds: max(
@@ -139,7 +141,8 @@ def vocal_evidence(
     reference: AudioBuffer | None = None,
     config: VocalConfig = VocalConfig(),
 ):
-    main = main_vocal_audio(audio).samples[0]
+    main = (main_vocal_audio(audio).samples[0] if config.center_bias
+            else np.sqrt(np.mean(audio.samples ** 2, axis=0)))
     if not main.size:
         return False, 0.0
     ref = (
@@ -317,7 +320,7 @@ def analyze_vocals(
                         1,
                     )
                 )
-                if audio.samples.shape[0] == 2
+                if audio.samples.shape[0] == 2 and config.center_bias
                 else None
             )
             a, b = core_start / audio.sample_rate, core_end / audio.sample_rate
