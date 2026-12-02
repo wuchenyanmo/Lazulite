@@ -35,3 +35,14 @@ def test_backing_activity_keeps_antiphase_vocals():
     assert analysis.segments
     assert profile["main_rms"].max() > .25
     assert np.all(profile["center_score_long"][100:1000] > .99)
+
+
+def test_batched_mask_matches_stft_reference_across_boundaries():
+    from scipy.signal import stft, istft
+    samples = np.random.default_rng(7).normal(0, .1, (2, 100003)).astype(np.float32)
+    _, _, spectrum = stft(samples, window="hann", nperseg=2048, noverlap=1536)
+    mid, side = (spectrum[0] + spectrum[1]) * .5, (spectrum[0] - spectrum[1]) * .5
+    a, b = np.abs(mid) ** 2, np.abs(side) ** 2
+    _, expected = istft(mid * np.clip((a - 1.7 * b) / (a + b + 1e-20), 0, 1), window="hann", nperseg=2048, noverlap=1536)
+    actual = extract_mid_stft(samples, 1.7)
+    np.testing.assert_allclose(actual[0], expected[:samples.shape[1]], atol=1e-7)
