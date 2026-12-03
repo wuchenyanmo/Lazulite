@@ -83,7 +83,7 @@ def _greedy(cache, indices):
         time_ms = _source_time(cache, int(frame))
         continuous = last_frame is not None and frame == last_frame + 1 and time_ms - last_time <= cache.frames.seconds * 1000 + 1
         prob = float(np.exp(float(lp[frame, token])))
-        if token != cache.blank_id and inverse.get(token) not in cache.special_tokens and token in inverse:
+        if token != cache.blank_id and token in inverse and (inverse[token] == '|' or inverse[token] not in cache.special_tokens):
             if previous == token and continuous:
                 if prob > peaks[-1]['prob']:
                     peaks[-1].update(prob=prob, time_ms=time_ms)

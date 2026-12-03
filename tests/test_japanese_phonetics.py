@@ -70,3 +70,11 @@ def test_candidate_kana_and_latin_options():
     score = score_candidates_in_window(acoustic, 0, 500, [{'reading': 'a1'}], strip_tone_digits=True)[0]
     assert score['romaji'] == 'a' and 'error' not in score
     assert 'error' in score_candidates_in_window(acoustic, 0, 500, [{'reading': 'あ'}], latin_normalize=False)[0]
+
+
+def test_free_decode_preserves_word_boundaries():
+    acoustic = acoustic_fixture()
+    probabilities = np.exp(acoustic.log_probabilities)
+    probabilities[3] = [.01, .01, .01, .97]
+    acoustic = replace(acoustic, log_probabilities=np.log(probabilities), special_tokens=('|',))
+    assert decode_window_phonetics(acoustic, 0, 500)['decoded_romaji'] == 'a|b'
