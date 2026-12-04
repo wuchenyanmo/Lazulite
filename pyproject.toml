@@ -44,6 +44,12 @@ bs-karaoke = [
     "rotary-embedding-torch==0.9.1",
     "PyYAML==6.0.3",
 ]
+game = [
+    "torch>=2.6",
+    "torchaudio>=2.6,<2.12",
+    "einops==0.8.2",
+    "PyYAML==6.0.3",
+]
 dev = [
     "build>=1.2",
     "pytest>=8.0",
