@@ -43,6 +43,31 @@ def test_source_windows_and_cache_round_trip(tmp_path):
     assert cached.mapping == acoustic.mapping
 
 
+def test_frame_on_crop_seam_uses_later_piece_source_time():
+    rate, stride = 16000, 320
+    seam = 803 * stride
+    later_start = 20 * rate
+    tail = 2 * stride
+    probabilities = np.tile([.99, .01], (805, 1))
+    probabilities[803] = [.01, .99]
+    acoustic = AcousticResult(
+        np.log(probabilities).astype(np.float32), {'a': 1}, 0,
+        FrameMap(rate, stride, 400),
+        ConcatMap(rate, seam + tail, (
+            Piece(0, seam, 0, seam),
+            Piece(later_start, later_start + tail, seam, seam + tail),
+        )),
+        (later_start + tail) / rate,
+    )
+
+    window = decode_window_phonetics(acoustic, 20000, 20020)
+    assert window['frame_count'] == 1
+    assert window['decoded_romaji'] == 'a'
+    assert window['decoded_peaks'][0]['time_ms'] == 20000
+    score = score_candidates_in_window(acoustic, 20000, 20020, [{'reading': 'あ'}])[0]
+    assert score['chars'][0]['time_ms'] == 20000
+
+
 def test_summary_confidence_and_candidate_scoring(tmp_path):
     acoustic = acoustic_fixture()
     request = JapaneseAlignmentRequest((JapaneseLine('line', 'ab', (

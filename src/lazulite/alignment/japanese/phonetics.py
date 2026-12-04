@@ -1,6 +1,7 @@
 """Read-only CTC evidence on source-audio coordinates; no model inference."""
 from dataclasses import asdict, dataclass
 import json
+from math import ceil
 import os
 from pathlib import Path
 import tempfile
@@ -57,12 +58,15 @@ def _window(cache, start_ms, end_ms):
         raise ValueError('expected a positive source-audio window')
     indices, covered = [], 0.0
     rate = cache.mapping.sample_rate
+    start_sample, end_sample = start_ms * rate / 1000, end_ms * rate / 1000
+    offset, stride = cache.frames.offset_samples, cache.frames.stride_samples
     for piece in cache.mapping.pieces:
-        lo, hi = max(start_ms * rate / 1000, piece.source_start), min(end_ms * rate / 1000, piece.source_end)
+        lo, hi = max(start_sample, piece.source_start), min(end_sample, piece.source_end)
         if hi <= lo:
             continue
-        a = max(0, int(np.ceil(cache.frames.index((piece.concat_start + lo - piece.source_start) / rate) - 1e-9)))
-        b = min(len(cache.log_probabilities), int(np.ceil(cache.frames.index((piece.concat_start + hi - piece.source_start) / rate) - 1e-9)))
+        origin = piece.source_start - piece.concat_start + offset
+        a = max(0, ceil((lo - origin) / stride))
+        b = min(len(cache.log_probabilities), ceil((hi - origin) / stride))
         if b > a:
             indices.extend(range(a, b))
             covered += (hi - lo) * 1000 / rate
@@ -70,7 +74,8 @@ def _window(cache, start_ms, end_ms):
 
 
 def _source_time(cache, frame):
-    sample = cache.frames.time(frame) * cache.mapping.sample_rate
+    # A frame exactly on a concatenation seam belongs to the later piece.
+    sample = cache.frames.offset_samples + frame * cache.frames.stride_samples
     return int(round(cache.mapping.to_source(sample, endpoint='start') * 1000 / cache.mapping.sample_rate))
 
 
