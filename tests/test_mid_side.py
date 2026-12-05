@@ -77,3 +77,38 @@ def test_spatial_views_distinguish_pan_and_diffuse():
     image = stereo_image(signal, sr)
     assert abs(image['left_right_balance']) < .08 and image['coherence'] < .55
     assert np.linalg.norm(extract_spatial_stft(signal, 'diffuse')) > .25 * np.linalg.norm(signal)
+
+
+@pytest.mark.parametrize('view', ['side', 'left', 'center', 'right', 'diffuse'])
+def test_smoothed_masks_match_whole_song_at_block_seams(view):
+    from scipy.fft import irfft
+    from scipy.signal.windows import hann
+    from lazulite.audio.mid_side import _spectrum, _smooth, _spatial_power, extract_side_stft, extract_spatial_stft
+    n_fft, hop = 2048, 512
+    samples = np.random.default_rng(9).normal(0, .1, (2, 100003)).astype(np.float32)
+    window = hann(n_fft, sym=False).astype(np.float32)
+    (left, right), length = _spectrum(samples, window, n_fft, hop)
+    mid, side = (left + right) * .5, (left - right) * .5
+    if view == 'side':
+        pm, ps = _smooth(abs(mid)**2), _smooth(abs(side)**2)
+        selected = (side * ps / (ps + pm + 1e-20))[None]
+    else:
+        pl, pr, cross = _spatial_power(left, right)
+        total = pl + pr + 1e-20
+        if view == 'left': selected = (left * np.maximum(0, pl-pr) / total)[None]
+        elif view == 'right': selected = (right * np.maximum(0, pr-pl) / total)[None]
+        elif view == 'center': selected = (mid * np.clip(2*cross.real / total, 0, 1))[None]
+        else:
+            gain = (1-np.clip(abs(cross)/(np.sqrt(pl*pr)+1e-20), 0, 1)) * 2*np.minimum(pl,pr)/total
+            selected = np.stack((left*gain, right*gain))
+    frames = irfft(selected, n=n_fft) * window
+    signal = np.zeros((len(selected), length), np.float32)
+    norm = np.zeros(length, np.float32)
+    for i in range(frames.shape[1]):
+        lo = i*hop
+        signal[:, lo:lo+n_fft] += frames[:, i]
+        norm[lo:lo+n_fft] += window**2
+    expected = signal[:, n_fft//2:n_fft//2+samples.shape[1]] / norm[n_fft//2:n_fft//2+samples.shape[1]]
+    if view != 'diffuse': expected = expected.repeat(2, axis=0)
+    actual = extract_side_stft(samples) if view == 'side' else extract_spatial_stft(samples, view)
+    np.testing.assert_allclose(actual, expected, atol=2e-7)

@@ -92,7 +92,8 @@ def _restore(samples, select, n_fft, hop_length, *, channels=1):
     output = np.empty((channels, count), dtype=np.float32)
     for start in range(0, count, block):
         end = min(start + block, count)
-        first, last = max(0, start - n_fft), min(count, end + n_fft)
+        context = n_fft + 2 * hop_length
+        first, last = max(0, start - context), min(count, end + context)
         left, right = stereo[:, first:last]
         mid_side = np.stack(((left + right) * .5, (left - right) * .5))
         spectrum, length = _spectrum(mid_side, window, n_fft, hop_length)
