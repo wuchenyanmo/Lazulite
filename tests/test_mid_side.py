@@ -46,3 +46,34 @@ def test_batched_mask_matches_stft_reference_across_boundaries():
     _, expected = istft(mid * np.clip((a - 1.7 * b) / (a + b + 1e-20), 0, 1), window="hann", nperseg=2048, noverlap=1536)
     actual = extract_mid_stft(samples, 1.7)
     np.testing.assert_allclose(actual[0], expected[:samples.shape[1]], atol=1e-7)
+
+
+def test_side_mask_suppresses_near_center_leakage_and_retains_wide_signal():
+    from lazulite.audio.mid_side import extract_side_stft, extract_spatial_stft, stereo_image
+    sr = 16000
+    t = np.arange(sr) / sr
+    center = np.sin(2 * np.pi * 400 * t)
+    wide = .35 * np.sin(2 * np.pi * 1000 * t)
+    stereo = np.asarray([center + wide, .9 * center - wide], dtype=np.float32)
+    side = extract_side_stft(stereo)[0]
+    linear = (stereo[0] - stereo[1]) / 2
+    mid = extract_spatial_stft(stereo, 'center')[0]
+    assert abs(side @ center) < abs(linear @ center) * .05
+    assert side @ wide > .95 * (linear @ wide)
+    assert abs(mid @ wide) < .02 * abs(mid @ center)
+    image = stereo_image(stereo, sr)
+    assert image['center_ratio'] > .8 and 0 < image['side_ratio'] < .2
+
+
+def test_spatial_views_distinguish_pan_and_diffuse():
+    from lazulite.audio.mid_side import extract_spatial_stft, stereo_image
+    sr = 16000
+    signal = np.random.default_rng(4).normal(0, .1, (2, 2 * sr)).astype(np.float32)
+    left = np.stack((signal[0], np.zeros_like(signal[0])))
+    assert stereo_image(left, sr)['left_right_balance'] == -1
+    assert stereo_image(left[::-1], sr)['left_right_balance'] == 1
+    assert np.allclose(extract_spatial_stft(left, 'left')[0], left[0], atol=1e-6)
+    assert not extract_spatial_stft(left, 'right').any()
+    image = stereo_image(signal, sr)
+    assert abs(image['left_right_balance']) < .08 and image['coherence'] < .55
+    assert np.linalg.norm(extract_spatial_stft(signal, 'diffuse')) > .25 * np.linalg.norm(signal)
