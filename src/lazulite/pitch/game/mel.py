@@ -19,6 +19,11 @@ class MelSpectrogram(torch.nn.Module):
     def forward(self, waveform):
         padding = self.win_length - self.hop_length
         waveform = F.pad(waveform, (padding // 2, (padding + 1) // 2), mode='reflect')
-        amplitude = torch.stft(waveform, self.n_fft, hop_length=self.hop_length, win_length=self.win_length,
-                              window=self.window, center=False, return_complex=True).abs()
+        options = dict(hop_length=self.hop_length, win_length=self.win_length, center=False, return_complex=True)
+        try:
+            spectrum = torch.stft(waveform, self.n_fft, window=self.window, **options)
+        except RuntimeError:
+            if waveform.device.type == 'cpu': raise
+            spectrum = torch.stft(waveform.cpu(), self.n_fft, window=self.window.cpu(), **options).to(waveform.device)
+        amplitude = spectrum.abs()
         return (self.mel_basis @ amplitude).clamp_min(self.clip_val).log()

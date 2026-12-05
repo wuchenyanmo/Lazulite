@@ -52,3 +52,34 @@ def test_note_projection_preserves_cropped_source_time_and_cancellation():
     assert transcribe(AudioBuffer(np.zeros_like(samples), sample_rate), model, {'ja': 2}, language='ja') == []
     with pytest.raises(Cancelled):
         transcribe(audio, model, {'ja': 2}, cancel=lambda: True)
+
+
+def test_cpu_stft_failure_propagates_without_retry(monkeypatch):
+    calls = []
+    def fail(*args, **kwargs):
+        calls.append(args[0].device.type)
+        raise RuntimeError('STFT failed')
+    monkeypatch.setattr(torch, 'stft', fail)
+    mel = MelSpectrogram(sample_rate=44100, n_mels=80, n_fft=2048, win_length=2048, hop_length=441,
+                         fmin=0, fmax=8000, clip_val=1e-5)
+    with pytest.raises(RuntimeError, match='STFT failed'):
+        mel(torch.zeros(1, 4410))
+    assert calls == ['cpu']
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires a non-CPU device')
+def test_gpu_stft_failure_computes_on_cpu_and_returns_to_gpu(monkeypatch):
+    original = torch.stft
+    calls = []
+    def stft(waveform, *args, **kwargs):
+        calls.append(waveform.device.type)
+        if waveform.device.type != 'cpu': raise RuntimeError('unsupported complex STFT')
+        return original(waveform, *args, **kwargs)
+    mel = MelSpectrogram(sample_rate=44100, n_mels=80, n_fft=2048, win_length=2048, hop_length=441,
+                         fmin=0, fmax=8000, clip_val=1e-5)
+    waveform = torch.randn(1, 4410)
+    expected = mel(waveform)
+    monkeypatch.setattr(torch, 'stft', stft)
+    actual = mel.cuda()(waveform.cuda())
+    assert actual.device.type == 'cuda' and calls == ['cuda', 'cpu']
+    torch.testing.assert_close(actual.cpu(), expected)
