@@ -32,7 +32,7 @@ class JapaneseConfig:
             raise ValueError('invalid Japanese configuration')
 
 
-from .input import profile_request as _profile, InputOptions, VERSION as INPUT_VERSION
+from .input import profile_request as _profile, InputOptions, VERSION as INPUT_VERSION, target_symbols
 
 
 def _intervals(request, spans, ranges, frames, derive=True):
@@ -42,7 +42,7 @@ def _intervals(request, spans, ranges, frames, derive=True):
         rows = []
         for u in line.units:
             a,b = ranges[u.unit_id]
-            rows.append([int(round(frames.time(spans[a][0])*1000)),int(round(frames.time(spans[b-1][1])*1000))] if b>a else None)
+            rows.append([max(0, round(frames.time(spans[a][0])*1000)), max(0, round(frames.time(spans[b-1][1])*1000))] if b>a else None)
         i=0
         while i<len(rows):
             j=i+1
@@ -65,7 +65,7 @@ def _intervals(request, spans, ranges, frames, derive=True):
     return raw,sources
 
 
-def _units(request,texts,ranges,problems,spans,concat,frames,derive=True):
+def _units(request,texts,ranges,problems,spans,concat,frames,derive=True, *, input_unit='char'):
     intervals,sources=_intervals(request,spans,ranges,frames,derive)
     units=[]
     for line in request.lines:
@@ -90,8 +90,9 @@ def _units(request,texts,ranges,problems,spans,concat,frames,derive=True):
             if cross:
                 issue.append(JapaneseIssue(u.unit_id,'crosses_removed_gap'))
             a,b=ranges[u.unit_id]
-            chars=tuple({'character':texts[u.unit_id][k-a] if len(texts[u.unit_id]) == b-a else None, 'frames':s,
-                         'concat_start':frames.time(s[0]),'concat_end':frames.time(s[1])} for k,s in enumerate(spans[a:b],a))
+            symbols = target_symbols(texts[u.unit_id], input_unit)
+            chars=tuple({'character':symbols[k-a] if len(symbols) == b-a else None, 'frames':s,
+                         'concat_start':max(0, frames.time(s[0])), 'concat_end':max(0, frames.time(s[1]))} for k,s in enumerate(spans[a:b],a))
             units.append(JapaneseUnitResult(u.unit_id,line.line_id,u.reading,texts[u.unit_id],timing,
                 Timing() if cross else timing,fragments,interval,cross,
                 sum(y.start-x.end for x,y in zip(fragments,fragments[1:])),chars,tuple(issue)))
@@ -148,7 +149,8 @@ def compute_acoustics(prepared: PreparedVocals, *, backend, include_activity=Fal
 def decode_japanese(acoustic: AcousticResult, request: JapaneseAlignmentRequest, *,
                     config=JapaneseConfig(), prepared=None, encoder=None, cancel=None, event_sink=None):
     checkpoint(cancel,event_sink,'decode')
-    texts,tokens,ranges,problems=_profile(request,acoustic.vocabulary,acoustic.blank_id,acoustic.special_tokens,encoder,InputOptions(config.latin_normalize, config.strip_tone_digits))
+    texts,tokens,ranges,problems=_profile(request,acoustic.vocabulary,acoustic.blank_id,acoustic.special_tokens,encoder,
+        InputOptions(config.latin_normalize, config.strip_tone_digits), input_unit=acoustic.input_unit)
     concat,frames,lp=acoustic.mapping,acoustic.frames,acoustic.log_probabilities
     execution={'adoption_policy':'proposed_endpoints_only; null_means_no_new_suggestion','route':'japanese',
         'profile':INPUT_VERSION if encoder is None else 'custom-encoder','ctc':CTC_VERSION,'config':asdict(config),
@@ -197,7 +199,7 @@ def decode_japanese(acoustic: AcousticResult, request: JapaneseAlignmentRequest,
     if spans is not None and config.hint_mode=='auto':
         from .calibration import calibrate
         checkpoint(cancel,event_sink,'calibration')
-        units=_units(request,texts,ranges,problems,spans,concat,frames,config.latin_normalize)
+        units=_units(request,texts,ranges,problems,spans,concat,frames,config.latin_normalize,input_unit=acoustic.input_unit)
         anchors,calibration=calibrate(request,units,ranges,concat,frames)
         calibration['mode']='auto'
         if anchors:
@@ -220,7 +222,8 @@ def finalize_japanese(decoded: DecodeResult, *, completion=True, cancel=None,eve
         units=tuple(JapaneseUnitResult(u.unit_id,l.line_id,u.reading,decoded.texts[u.unit_id],Timing(),Timing(),
             issues=(JapaneseIssue(u.unit_id,decoded.reason),)) for l in request.lines for u in l.units)
     else:
-        units=_units(request,decoded.texts,decoded.ranges,decoded.problems,decoded.spans,decoded.mapping,decoded.frames,decoded.execution['config']['latin_normalize'])
+        units=_units(request,decoded.texts,decoded.ranges,decoded.problems,decoded.spans,decoded.mapping,decoded.frames,
+                     decoded.execution['config']['latin_normalize'], input_unit=decoded.execution.get('backend', {}).get('input_unit', 'char'))
         if completion:
             from .completion import complete_units, VERSION as COMPLETION_VERSION
             completion_request=request

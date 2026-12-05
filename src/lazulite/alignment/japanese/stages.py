@@ -14,7 +14,7 @@ class FrameMap:
     offset_samples: float = 0
 
     def __post_init__(self):
-        if any(type(v) is not int or v <= 0 for v in (self.sample_rate,self.stride_samples,self.receptive_samples)) or not isfinite(self.offset_samples) or self.offset_samples < 0:
+        if any(type(v) is not int or v <= 0 for v in (self.sample_rate,self.stride_samples,self.receptive_samples)) or not isfinite(self.offset_samples) or self.offset_samples < -self.stride_samples:
             raise ValueError('invalid frame mapping')
 
     @property
@@ -42,6 +42,10 @@ class AcousticResult:
     rest: np.ndarray | None = None
     description: dict = field(default_factory=dict)
     special_tokens: tuple[str, ...] = ()
+
+    @property
+    def input_unit(self):
+        return self.description.get('backend', {}).get('input_unit', 'char')
 
     def __post_init__(self):
         lp = self.log_probabilities

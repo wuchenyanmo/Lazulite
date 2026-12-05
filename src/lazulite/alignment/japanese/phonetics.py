@@ -24,13 +24,14 @@ class EmissionsCache:
     mapping: ConcatMap
     original_duration: float
     special_tokens: tuple[str, ...] = ()
+    input_unit: str = 'char'
 
 
 def save_emissions_cache(path, acoustic):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     metadata = {key: getattr(acoustic, key) for key in ('vocabulary', 'blank_id', 'original_duration', 'special_tokens')}
-    metadata.update(frames=asdict(acoustic.frames), mapping=asdict(acoustic.mapping))
+    metadata.update(frames=asdict(acoustic.frames), mapping=asdict(acoustic.mapping), input_unit=acoustic.input_unit)
     fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}-', dir=path.parent)
     try:
         with os.fdopen(fd, 'wb') as stream:
@@ -50,7 +51,7 @@ def load_emissions_cache(path):
         mapping['pieces'] = tuple(Piece(**piece) for piece in mapping['pieces'])
         return EmissionsCache(stored['log_probabilities'], metadata['vocabulary'], metadata['blank_id'],
                               FrameMap(**metadata['frames']), ConcatMap(**mapping),
-                              metadata['original_duration'], tuple(metadata['special_tokens']))
+                              metadata['original_duration'], tuple(metadata['special_tokens']), metadata.get('input_unit', 'char'))
 
 
 def _window(cache, start_ms, end_ms):
@@ -66,6 +67,8 @@ def _window(cache, start_ms, end_ms):
             continue
         origin = piece.source_start - piece.concat_start + offset
         a = max(0, ceil((lo - origin) / stride))
+        if offset < 0 and piece.concat_start == 0 and lo == piece.source_start:
+            a = 0
         b = min(len(cache.log_probabilities), ceil((hi - origin) / stride))
         if b > a:
             indices.extend(range(a, b))
@@ -75,8 +78,12 @@ def _window(cache, start_ms, end_ms):
 
 def _source_time(cache, frame):
     # A frame exactly on a concatenation seam belongs to the later piece.
-    sample = cache.frames.offset_samples + frame * cache.frames.stride_samples
+    sample = max(0, cache.frames.offset_samples + frame * cache.frames.stride_samples)
     return int(round(cache.mapping.to_source(sample, endpoint='start') * 1000 / cache.mapping.sample_rate))
+
+
+def _joined(values, input_unit):
+    return (' ' if input_unit == 'mora_token' else '').join(filter(None, values))
 
 
 def _greedy(cache, indices):
@@ -95,7 +102,7 @@ def _greedy(cache, indices):
             else:
                 peaks.append({'char': inverse[token], 'prob': prob, 'time_ms': time_ms})
         previous, last_frame, last_time = token, frame, time_ms
-    return {'decoded_romaji': ''.join(item['char'] for item in peaks), 'decoded_peaks': peaks}
+    return {'decoded_romaji': _joined((item['char'] for item in peaks), cache.input_unit), 'decoded_peaks': peaks}
 
 
 def decode_window_phonetics(cache, start_ms, end_ms):
@@ -139,9 +146,10 @@ def summarize_alignment_phonetics(acoustic, decoded, result, *, padding_ms=200):
         interval = [int(round(min(a for a, b in endpoints))), int(round(max(b for a, b in endpoints)))] if endpoints else None
         free = decode_window_phonetics(acoustic, max(0, interval[0] - padding_ms), interval[1] + padding_ms) if interval else {'decoded_romaji': '', 'decoded_peaks': [], 'frame_count': 0, 'covered_ms': 0}
         rows.append({'line_id': line.line_id, 'line_number': number, 'surface_text': line.text, 'range_ms': interval,
-                     'expected_romaji': ''.join(decoded.texts[u.unit_id] for u in line.units),
+                     'expected_romaji': _joined((decoded.texts[u.unit_id] for u in line.units), acoustic.input_unit),
                      **free, 'units': units, **_stats([char for unit in units for char in unit['chars']])})
-    return {'schema_version': 'lazulite-phonetics-v1', 'padding_ms': padding_ms, 'lines': rows}
+    return {'schema_version': 'lazulite-phonetics-v1', 'padding_ms': padding_ms,
+            'input_unit': acoustic.input_unit, 'lines': rows}
 
 
 def score_candidates_in_window(cache, start_ms, end_ms, candidates, *, latin_normalize=True, strip_tone_digits=False):
@@ -157,8 +165,8 @@ def score_candidates_in_window(cache, start_ms, end_ms, candidates, *, latin_nor
         request = JapaneseAlignmentRequest((JapaneseLine('candidate', reading, (
             JapaneseUnit('candidate', (0, len(reading)), reading, 'unknown', 'candidate'),)),))
         prepared = prepare_input(request, cache.vocabulary, cache.blank_id, cache.special_tokens,
-                                 InputOptions(latin_normalize, strip_tone_digits))
-        row['romaji'] = ''.join(prepared['texts'].values())
+                                 InputOptions(latin_normalize, strip_tone_digits), input_unit=cache.input_unit)
+        row['romaji'] = _joined(prepared['texts'].values(), cache.input_unit)
         if prepared['problems'] and any(problem != 'profile_hold' for problem in prepared['problems'].values()) or not prepared['tokens']:
             scores.append({**row, 'error': 'no_emittable_targets'})
             continue

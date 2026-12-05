@@ -1,4 +1,4 @@
-"""Local Wav2Vec2 CTC adapter with configuration-derived vocabulary and frames."""
+"""Local Wav2Vec2 and HuBERT CTC adapters with declared input and frame clocks."""
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -29,14 +29,20 @@ def _inspect_hf(path):
     """Read small configuration files once; return layout and resolved model files."""
     path = Path(path)
     config = _object_file(path/'config.json')
-    if config.get('model_type') != 'wav2vec2' or config.get('add_adapter', False):
-        raise UnsupportedModel('this adapter requires Wav2Vec2 CTC without output adapters')
+    family = config.get('model_type')
+    if family not in ('wav2vec2', 'hubert') or config.get('add_adapter', False):
+        raise UnsupportedModel('expected Wav2Vec2 or RomajiASR HuBERT CTC without output adapters')
+    hubert = family == 'hubert'
+    if hubert and 'SingingHubertForCTC' not in config.get('architectures', []):
+        raise UnsupportedModel('expected the RomajiASR singing HuBERT checkpoint')
     processor = path/'preprocessor_config.json'
-    pre = _object_file(processor) if processor.is_file() else _object_file(path/'processor_config.json')['feature_extractor']
+    pre = ({'sampling_rate': 16000, 'feature_size': 1, 'do_normalize': False} if hubert
+           else _object_file(processor) if processor.is_file() else _object_file(path/'processor_config.json')['feature_extractor'])
     if not isinstance(pre, dict): raise ValueError('feature extractor must be an object')
-    vocab = _object_file(path/'vocab.json')
+    vocab_name = 'phoneme_vocab.json' if hubert else 'vocab.json'
+    vocab = _object_file(path/vocab_name)
     added = path/'added_tokens.json'
-    if added.is_file(): vocab.update(_object_file(added))
+    if not hubert and added.is_file(): vocab.update(_object_file(added))
     stride, receptive = 1, 1
     kernels, strides = config['conv_kernel'], config['conv_stride']
     if not kernels or len(kernels) != len(strides) or any(type(v) is not int or v<=0 for v in kernels+strides):
@@ -44,21 +50,29 @@ def _inspect_hf(path):
     for kernel, step in zip(kernels,strides):
         receptive += (kernel-1)*stride
         stride *= step
-    frames = FrameMap(pre['sampling_rate'],stride,receptive)
+    offset = -pre['sampling_rate'] * 20 // 1000 if hubert else 0
+    frames = FrameMap(pre['sampling_rate'],stride,receptive,offset)
     columns, blank = config['vocab_size'], config['pad_token_id']
     if type(columns) is not int or columns<=0 or type(blank) is not int or not 0<=blank<columns or any(type(v) is not int or not 0<=v<columns for v in vocab.values()) or len(set(vocab.values()))!=len(vocab):
         raise ValueError('invalid model vocabulary/output layout')
-    weight_names = ('model.safetensors', 'pytorch_model.bin', 'model.safetensors.index.json', 'pytorch_model.bin.index.json')
+    mora_special = ('<blank>', '<unk>', 'SOS', 'EOS')
+    if hubert and (columns != 161 or len(vocab) != columns or vocab.get('<blank>') != blank
+                   or not set(mora_special + ('N', 'cl')).issubset(vocab)):
+        raise ValueError('invalid RomajiASR token vocabulary')
+    weight_names = ('model.safetensors',) if hubert else ('model.safetensors', 'pytorch_model.bin', 'model.safetensors.index.json', 'pytorch_model.bin.index.json')
     if not any((path/name).is_file() for name in weight_names):
         raise ValueError('model weights are missing')
     if pre.get('feature_size') != 1 or type(pre.get('do_normalize')) is not bool:
         raise ValueError('explicit mono feature extractor configuration required')
-    names = ('config.json', 'preprocessor_config.json', 'processor_config.json', 'vocab.json', 'added_tokens.json', *weight_names)
+    names = ('config.json', vocab_name, *weight_names)
+    if not hubert:
+        names += ('preprocessor_config.json', 'processor_config.json', 'added_tokens.json')
     files = [path/name for name in names if (path/name).is_file()]
     for file in tuple(files):
         if file.name.endswith('.index.json'):
             files.extend(contained_file(path, shard) for shard in _shards(file))
-    return vocab, blank, columns, frames, pre['do_normalize'], tuple(files)
+    special = mora_special if hubert else tuple(k for k in vocab if len(k) != 1 or k == '|')
+    return vocab, blank, columns, frames, pre['do_normalize'], tuple(files), family, special
 
 
 def inspect_hf_model(path):
@@ -115,13 +129,19 @@ class NextFireBackend:
         self.frames = info['frames']
         self.normalize = info['normalize']
         self._files = info['files']
-        self.special_tokens = tuple(k for k in self.vocab if len(k) != 1 or k == '|')
+        self.special_tokens = info['special_tokens']
+        self.input_unit = info['input_unit']
         self._model = None
 
     @property
     def description(self):
-        return {'adapter':'wav2vec2-ctc','model_path':str(self.config.model_path),
-                'device':self.config.device,'dtype':'float32','normalize':self.normalize}
+        return {'adapter':self._expected_type,'model_path':str(self.config.model_path),
+                'device':self.config.device,'dtype':'float32','normalize':self.normalize,
+                'input_unit':self.input_unit,'frame_offset_ms':self.frames.offset_samples * 1000 / self.frames.sample_rate}
+
+    def _load_model(self, torch):
+        from transformers import Wav2Vec2ForCTC
+        return Wav2Vec2ForCTC.from_pretrained(self.config.model_path, local_files_only=True, dtype=torch.float32)
 
     def emissions(self,audio,*,cancel=None,event_sink=None):
         if audio.sample_rate!=self.frames.sample_rate or audio.samples.shape[0]!=1:
@@ -133,9 +153,7 @@ class NextFireBackend:
             self._torch=torch
             from lazulite._runtime import preserve_random_state
             with preserve_random_state(torch):
-                from transformers import Wav2Vec2ForCTC
-                self._model=Wav2Vec2ForCTC.from_pretrained(self.config.model_path,local_files_only=True,
-                    dtype=torch.float32).to(self.config.device).eval()
+                self._model=self._load_model(torch).to(self.config.device).eval()
         def forward(y):
             t=self._torch
             from lazulite._runtime import preserve_random_state
@@ -146,6 +164,15 @@ class NextFireBackend:
 
     def close(self):
         self._model=None
+
+
+class RomajiASRBackend(NextFireBackend):
+    _expected_type = 'hubert-mora-ctc'
+
+    def _load_model(self, torch):
+        from transformers import HubertForCTC
+        return HubertForCTC.from_pretrained(self.config.model_path, local_files_only=True,
+                                            use_safetensors=True, dtype=torch.float32)
 
 
 MMS_VOCAB = {c: i for i, c in enumerate("-aienoutsrmkldghybpwcvjzf'q x".replace(" ", ""))}
@@ -172,10 +199,14 @@ def describe_model(path):
         weights = contained_file(path, value.get('weights'))
         return {'type': 'torchaudio-mms-fa', 'vocabulary': MMS_VOCAB.copy(), 'blank': 0,
                 'columns': 28, 'frames': FrameMap(16000, 320, 400), 'normalize': True,
-                'files': (declaration, weights)}
-    vocab, blank, columns, frames, normalize, files = _inspect_hf(path)
-    return {'type': 'wav2vec2-ctc', 'vocabulary': vocab, 'blank': blank, 'columns': columns,
-            'frames': frames, 'normalize': normalize, 'files': files}
+                'files': (declaration, weights), 'input_unit': 'char', 'special_tokens': (),
+                'supports_tone_digits': True, 'recommended_smart_extend': True}
+    vocab, blank, columns, frames, normalize, files, family, special = _inspect_hf(path)
+    mora = family == 'hubert'
+    return {'type': 'hubert-mora-ctc' if mora else 'wav2vec2-ctc', 'vocabulary': vocab, 'blank': blank, 'columns': columns,
+            'frames': frames, 'normalize': normalize, 'files': files,
+            'input_unit': 'mora_token' if mora else 'char', 'special_tokens': special,
+            'supports_tone_digits': not mora, 'recommended_smart_extend': mora}
 
 
 def inspect_model(path):
@@ -229,5 +260,5 @@ class MMSFABackend(NextFireBackend):
 
 def open_backend(path, device='cpu'):
     info = describe_model(path)
-    cls = MMSFABackend if info['type'] == 'torchaudio-mms-fa' else NextFireBackend
+    cls = {'torchaudio-mms-fa': MMSFABackend, 'wav2vec2-ctc': NextFireBackend, 'hubert-mora-ctc': RomajiASRBackend}[info['type']]
     return cls(NextFireConfig(Path(path), device), _info=info)

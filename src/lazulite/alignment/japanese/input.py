@@ -6,7 +6,7 @@ import unicodedata
 from .kana import to_hiragana, is_kana, split_morae
 from .profile import JaHepburnProfile, is_hold
 
-VERSION = 'alignment-input/2'
+VERSION = 'alignment-input/3'
 _HEPBURN = JaHepburnProfile()
 
 
@@ -30,26 +30,35 @@ def nonpronouncing(text):
     return bool(text) and all(c.isspace() or unicodedata.category(c).startswith('P') for c in text) and not any(c in 'ー〜～~' for c in text)
 
 
-def reading_pieces(reading, options=InputOptions()):
+def reading_pieces(reading, options=InputOptions(), *, input_unit='char'):
     """Internal script/mora pieces, with original reading code point ranges."""
+    if not options.latin_normalize:
+        return [(reading, 0, len(reading), False)]
+
+    def separates(index):
+        char = reading[index]
+        if input_unit == 'mora_token' and char in "'’" and 0 < index < len(reading)-1:
+            left, right = reading[index-1], reading[index+1]
+            if left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
+                return False
+        return nonpronouncing(char)
+
     # Split punctuation before normalization so it cannot block sokuon context.
-    if any(nonpronouncing(c) for c in reading):
+    if any(separates(index) for index in range(len(reading))):
         result = []
         for match in re.finditer(r'[^\s]+|\s+', reading):
             start = match.start()
             run = ''
             for i, char in enumerate(match.group()):
-                if nonpronouncing(char):
+                if separates(match.start()+i):
                     if run:
-                        result.extend((t, a+start, b+start, k) for t,a,b,k in reading_pieces(run, options))
+                        result.extend((t, a+start, b+start, k) for t,a,b,k in reading_pieces(run, options, input_unit=input_unit))
                     run = ''; start = match.start()+i+1
                 else:
                     run += char
             if run:
-                result.extend((t, a+start, b+start, k) for t,a,b,k in reading_pieces(run, options))
+                result.extend((t, a+start, b+start, k) for t,a,b,k in reading_pieces(run, options, input_unit=input_unit))
         return result
-    if not options.latin_normalize:
-        return [(reading, 0, len(reading), False)]
     # Keep combining marks and half-width voicing attached before normalization.
     clusters = []
     for i, c in enumerate(reading):
@@ -82,13 +91,15 @@ def reading_pieces(reading, options=InputOptions()):
     return result or [(reading, 0, len(reading), False)]
 
 
-def split_request(request, options=InputOptions()):
+def split_request(request, options=InputOptions(), *, input_unit='char'):
     """Return internal units and their stable original-unit mapping; no editor mutation."""
     lines, origins = [], {}
     for line in request.lines:
         units = []
         for unit in line.units:
-            pieces = reading_pieces(unit.reading, options)
+            pieces = reading_pieces(unit.reading, options, input_unit=input_unit)
+            if input_unit == 'mora_token' and options.latin_normalize and not is_hold(to_hiragana(unit.reading.strip())):
+                pieces = [piece for piece in pieces if not is_hold(to_hiragana(piece[0]))]
             for i, (text, a, b, kana) in enumerate(pieces):
                 uid = unit.unit_id if len(pieces) == 1 else f'{unit.unit_id}/piece/{i}'
                 origins[uid] = unit.unit_id
@@ -100,6 +111,8 @@ def split_request(request, options=InputOptions()):
 
 
 def model_texts(readings, options=InputOptions(), groups=None):
+    if not options.latin_normalize:
+        return [''.join(reading.split()) for reading in readings]
     pieces = [reading_pieces(r, options) for r in readings]
     flat = [p for group in pieces for p in group]
     kana_values = _HEPBURN.unit_texts([p[0] if p[3] else '' for p in flat], ['ja']*len(flat), [[] for _ in flat])
@@ -127,29 +140,45 @@ def model_texts(readings, options=InputOptions(), groups=None):
     return out
 
 
-def profile_request(request, vocabulary, blank, special_tokens=(), encoder=None, options=InputOptions()):
+def target_symbols(text, input_unit):
+    return text.split() if input_unit == 'mora_token' else list(text)
+
+
+def _mora_texts(readings, vocabulary, options):
+    from .mora import mora_text
+    if not options.latin_normalize:
+        return [' '.join(reading.split()) for reading in readings]
+    return [' '.join(filter(None, (mora_text(piece[0], vocabulary)
+                    for piece in reading_pieces(reading, options, input_unit='mora_token')))) for reading in readings]
+
+
+def profile_request(request, vocabulary, blank, special_tokens=(), encoder=None, options=InputOptions(), *, input_unit='char'):
     texts, tokens, ranges, problems = {}, [], {}, {}
     vocab_ids = set(vocabulary.values())
     special_set = set(special_tokens)
     for line in request.lines:
-        values = model_texts([u.reading for u in line.units], options, [u.input_group or u.unit_id for u in line.units])
+        readings = [u.reading for u in line.units]
+        values = (_mora_texts(readings, vocabulary, options) if input_unit == 'mora_token'
+                  else model_texts(readings, options, [u.input_group or u.unit_id for u in line.units]))
         for u, text in zip(line.units, values):
             texts[u.unit_id] = text
             begin = len(tokens)
-            encoded = encoder(text, vocabulary) if encoder is not None and text else ([vocabulary[c] for c in text] if text and all(c in vocabulary and c not in special_set and c not in '| ' and vocabulary[c] != blank for c in text) else None)
+            symbols = target_symbols(text, input_unit)
+            encoded = encoder(text, vocabulary) if encoder is not None and text else (
+                [vocabulary[c] for c in symbols] if all(c in vocabulary and c not in special_set and c != '|' and vocabulary[c] != blank for c in symbols) else None)
             if encoded:
                 if any(type(t) is not int or t == blank or t not in vocab_ids for t in encoded):
                     raise ValueError('encoder produced invalid target IDs')
                 tokens.extend(encoded)
             else:
-                problems[u.unit_id] = 'profile_hold' if options.latin_normalize and is_hold(to_hiragana(u.reading)) else 'unresolved_reading'
+                problems[u.unit_id] = 'profile_hold' if options.latin_normalize and is_hold(to_hiragana(u.reading.strip())) else 'unresolved_reading'
             ranges[u.unit_id] = (begin, len(tokens))
     return texts, tokens, ranges, problems
 
 
-def prepare_input(request, vocabulary, blank, special_tokens=(), options=InputOptions()):
-    internal, origins = split_request(request, options)
-    texts, tokens, ranges, problems = profile_request(internal, vocabulary, blank, special_tokens, options=options)
+def prepare_input(request, vocabulary, blank, special_tokens=(), options=InputOptions(), *, input_unit='char'):
+    internal, origins = split_request(request, options, input_unit=input_unit)
+    texts, tokens, ranges, problems = profile_request(internal, vocabulary, blank, special_tokens, options=options, input_unit=input_unit)
     return {'request': internal, 'origins': origins, 'texts': texts, 'tokens': tokens, 'ranges': ranges,
             'problems': problems, 'version': VERSION,
-            'unknown_characters': {uid: sorted({c for c in text if c not in vocabulary or c in special_tokens or vocabulary.get(c) == blank}) for uid, text in texts.items() if uid in problems}}
+            'unknown_characters': {uid: sorted({c for c in target_symbols(text, input_unit) if c not in vocabulary or c in special_tokens or vocabulary.get(c) == blank}) for uid, text in texts.items() if uid in problems}}
