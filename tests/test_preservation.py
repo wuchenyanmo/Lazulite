@@ -85,6 +85,33 @@ def test_split_has_contiguous_short_tail_and_uses_valley(with_valley):
         assert 380 <= pieces[0][1] <= 421
 
 
+@pytest.mark.parametrize("seconds", [8, 10, 15])
+def test_soft_limit_preserves_continuous_vocal(seconds):
+    activity = np.ones(seconds * 100, np.float32)
+    config = VocalConfig(hop_length=1, frame_length=2)
+    assert split_long_interval(config, 0, len(activity), activity, activity, 100) == [(0, len(activity))]
+
+
+@pytest.mark.parametrize("seconds,depth", [(12, 1.0), (20, 0.08), (20, 0.001)])
+def test_long_vocal_splits_at_deep_or_relaxed_shallow_valley(seconds, depth):
+    activity = np.ones(seconds * 100, np.float32)
+    center = len(activity) // 2
+    activity[center-20:center+21] -= depth
+    config = VocalConfig(hop_length=1, frame_length=2)
+    pieces = split_long_interval(config, 0, len(activity), activity, activity, 100)
+    assert pieces == [(0, center), (center, len(activity))]
+
+
+@pytest.mark.parametrize("seconds", [16, 31, 46])
+def test_continuous_long_vocal_respects_hard_limit(seconds):
+    activity = np.ones(seconds * 100, np.float32)
+    config = VocalConfig(hop_length=1, frame_length=2)
+    pieces = split_long_interval(config, 0, len(activity), activity, activity, 100)
+    assert pieces[0][0] == 0 and pieces[-1][1] == len(activity)
+    assert all(a[1] == b[0] for a, b in zip(pieces, pieces[1:]))
+    assert all(0 < end - start <= 1500 for start, end in pieces)
+
+
 @pytest.mark.parametrize(
     "seconds,amplitude,expected", [(4, 0.2, False), (8, 0.2, True), (8, 0.001, False)]
 )
@@ -522,6 +549,8 @@ def test_default_providers_do_not_report_network_failure_as_empty_success():
     class Broken:
         def get(self, *args, **kwargs):
             raise ConnectionError("offline fixture")
+
+        post = get
 
     providers = tuple(
         cls(session=Broken())

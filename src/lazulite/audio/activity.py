@@ -17,7 +17,8 @@ class VocalConfig:
     padding_seconds: float = 0.18
     min_segment_seconds: float = 0.45
     max_gap_seconds: float = 0.22
-    max_segment_seconds: float = 8.0
+    soft_segment_seconds: float = 8.0
+    max_segment_seconds: float = 15.0
     long_valley_threshold: float = 0.30
     vocal_db_threshold: float = -30.0
     min_vocal_seconds: float = 5.0
@@ -28,7 +29,10 @@ class VocalConfig:
             raise ValueError("frame_length/hop_length must be positive")
         if not 0 <= self.keep_threshold <= self.enter_threshold <= 1:
             raise ValueError("invalid hysteresis thresholds")
-        if not 0 < self.min_segment_seconds < self.max_segment_seconds:
+        if (
+            not 0 < self.min_segment_seconds < self.max_segment_seconds
+            or self.soft_segment_seconds <= 0
+        ):
             raise ValueError("invalid segment durations")
         if (
             min(
@@ -181,13 +185,17 @@ def split_long_interval(
     max_frames = max(
         int(round(config.max_segment_seconds * sr / config.hop_length)), min_frames + 1
     )
+    soft_frames = min(
+        max_frames,
+        max(round(config.soft_segment_seconds * sr / config.hop_length), min_frames + 1),
+    )
     valley_window = max(int(round(0.18 * sr / config.hop_length)), 1)
     min_peak_distance = max(min_frames // 2, 1)
     while True:
         next_intervals = []
         changed = False
         for cur_start, cur_end in intervals:
-            if cur_end - cur_start <= max_frames:
+            if cur_end - cur_start <= soft_frames:
                 next_intervals.append((cur_start, cur_end))
                 continue
             local_split = split_activity[cur_start:cur_end]
@@ -196,28 +204,32 @@ def split_long_interval(
                 continue
             search_local = local_split[min_frames : len(local_split) - min_frames]
             best_split = None
-            best_score = float("-inf")
             if search_local.size > 0:
                 dynamic_range = float(
                     np.percentile(local_split, 85) - np.percentile(local_split, 15)
                 )
                 min_prominence = max(0.035, 0.22 * dynamic_range)
-                valley_indices, valley_props = find_peaks(
-                    -search_local, prominence=min_prominence, distance=min_peak_distance
-                )
-                if valley_indices.size > 0:
-                    prominences = valley_props.get(
-                        "prominences", np.zeros_like(valley_indices, dtype=np.float32)
+                # Over the hard limit, progressively admit shallower local valleys.
+                levels = [(min_prominence, config.long_valley_threshold)]
+                if cur_end - cur_start > max_frames:
+                    levels += [
+                        (min_prominence * 0.5, config.long_valley_threshold * 0.5),
+                        (min_prominence * 0.2, config.long_valley_threshold * 0.2),
+                        (0.0, float("-inf")),
+                    ]
+                interval_median = float(np.median(local_split))
+                interval_low = float(np.percentile(local_split, 20))
+                for prominence_floor, score_floor in levels:
+                    valley_indices, valley_props = find_peaks(
+                        -search_local, prominence=prominence_floor, distance=min_peak_distance
                     )
-                    interval_median = float(np.median(local_split))
-                    interval_low = float(np.percentile(local_split, 20))
-                    for local_idx, prominence in zip(valley_indices, prominences):
+                    best_score = float("-inf")
+                    candidate = None
+                    for local_idx, prominence in zip(valley_indices, valley_props["prominences"]):
                         frame_idx = cur_start + min_frames + int(local_idx)
                         local_start = max(cur_start, frame_idx - valley_window)
                         local_end = min(cur_end, frame_idx + valley_window)
-                        valley_value = float(
-                            np.mean(split_activity[local_start:local_end])
-                        )
+                        valley_value = float(np.mean(split_activity[local_start:local_end]))
                         raw_value = float(np.mean(activity[local_start:local_end]))
                         valley_depth = interval_median - valley_value
                         low_bonus = max(0.0, interval_low - valley_value)
@@ -234,8 +246,14 @@ def split_long_interval(
                         )
                         if candidate_score > best_score:
                             best_score = candidate_score
-                            best_split = frame_idx
-            if best_split is None or best_score < config.long_valley_threshold:
+                            candidate = frame_idx
+                    if candidate is not None and best_score >= score_floor:
+                        best_split = candidate
+                        break
+            if best_split is None:
+                if cur_end - cur_start <= max_frames:
+                    next_intervals.append((cur_start, cur_end))
+                    continue
                 hard_split = cur_start + max_frames
                 if cur_end - hard_split < min_frames:
                     hard_split = (cur_start + cur_end) // 2
