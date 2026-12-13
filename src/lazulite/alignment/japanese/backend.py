@@ -179,12 +179,12 @@ MMS_VOCAB = {c: i for i, c in enumerate("-aienoutsrmkldghybpwcvjzf'q x".replace(
 
 
 def contained_file(root, name):
-    if not isinstance(name, str) or Path(name).is_absolute():
-        raise ValueError('weight path must be relative to the model directory')
+    if not isinstance(name, str) or not name or Path(name).is_absolute() or '\\' in name or ':' in name or '..' in Path(name).parts:
+        raise ValueError('resource path must be relative to the model directory')
     root = Path(root).resolve()
     file = (root / name).resolve()
     if not file.is_relative_to(root) or not file.is_file():
-        raise ValueError('weight file is missing or outside the model directory')
+        raise ValueError(f'resource file is missing or outside the model directory: {name}')
     return file
 
 
@@ -194,19 +194,35 @@ def describe_model(path):
     declaration = path / 'alignment-model.json'
     if declaration.is_file():
         value = _object_file(declaration)
+        if value.get('type') in ('karatimer-romajiasr', 'karatimer-nest'):
+            from .karatimer_metadata import describe_karatimer
+            return describe_karatimer(path, value)
+        if value.get('type') == 'wav2vec2-ctc':
+            info = _describe_hf(path)
+            if info['type'] != 'wav2vec2-ctc':
+                raise ValueError('declared Wav2Vec2 model has a different architecture')
+            weights = contained_file(path, value.get('weights'))
+            return {**info, 'files': (*info['files'], declaration, weights),
+                    'package_id': value.get('package_id'), 'version': value.get('version')}
         if value.get('type') != 'torchaudio-mms-fa':
-            raise UnsupportedModel('unsupported alignment model type')
+            raise ValueError(f"unsupported declared alignment model type: {value.get('type')}")
         weights = contained_file(path, value.get('weights'))
         return {'type': 'torchaudio-mms-fa', 'vocabulary': MMS_VOCAB.copy(), 'blank': 0,
                 'columns': 28, 'frames': FrameMap(16000, 320, 400), 'normalize': True,
                 'files': (declaration, weights), 'input_unit': 'char', 'special_tokens': (),
-                'supports_tone_digits': True, 'recommended_smart_extend': True}
+                'supports_tone_digits': True, 'recommended_smart_extend': True,
+                'supports_smart_extend': True, 'package_id': value.get('package_id'), 'version': value.get('version')}
+    return _describe_hf(path)
+
+
+def _describe_hf(path):
     vocab, blank, columns, frames, normalize, files, family, special = _inspect_hf(path)
     mora = family == 'hubert'
     return {'type': 'hubert-mora-ctc' if mora else 'wav2vec2-ctc', 'vocabulary': vocab, 'blank': blank, 'columns': columns,
             'frames': frames, 'normalize': normalize, 'files': files,
             'input_unit': 'mora_token' if mora else 'char', 'special_tokens': special,
-            'supports_tone_digits': not mora, 'recommended_smart_extend': mora}
+            'supports_tone_digits': not mora, 'recommended_smart_extend': mora,
+            'supports_smart_extend': True, 'package_id': None, 'version': None}
 
 
 def inspect_model(path):
@@ -260,5 +276,9 @@ class MMSFABackend(NextFireBackend):
 
 def open_backend(path, device='cpu'):
     info = describe_model(path)
-    cls = {'torchaudio-mms-fa': MMSFABackend, 'wav2vec2-ctc': NextFireBackend, 'hubert-mora-ctc': RomajiASRBackend}[info['type']]
+    if info['type'].startswith('karatimer-'):
+        from .karatimer import KaratimerRomajiBackend, KaratimerNestBackend
+        cls = {'karatimer-romajiasr': KaratimerRomajiBackend, 'karatimer-nest': KaratimerNestBackend}[info['type']]
+    else:
+        cls = {'torchaudio-mms-fa': MMSFABackend, 'wav2vec2-ctc': NextFireBackend, 'hubert-mora-ctc': RomajiASRBackend}[info['type']]
     return cls(NextFireConfig(Path(path), device), _info=info)

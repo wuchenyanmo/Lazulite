@@ -143,14 +143,19 @@ def compute_acoustics(prepared: PreparedVocals, *, backend, include_activity=Fal
         'original_id':prepared.original_id,'segment_source':prepared.segment_source,
         'no_vocal':prepared.segment_source=='automatic' and prepared.analysis.is_vocal is False,
         'auto_conflict':prepared.segment_source=='manual' and prepared.analysis.is_vocal is False},
-        tuple(backend.special_tokens))
+        tuple(backend.special_tokens), getattr(backend, 'timing_evidence', None), getattr(backend, 'input_resources', None),
+        tuple((s.core_start, s.core_end) for s in segments))
 
 
 def decode_japanese(acoustic: AcousticResult, request: JapaneseAlignmentRequest, *,
                     config=JapaneseConfig(), prepared=None, encoder=None, cancel=None, event_sink=None):
     checkpoint(cancel,event_sink,'decode')
     texts,tokens,ranges,problems=_profile(request,acoustic.vocabulary,acoustic.blank_id,acoustic.special_tokens,encoder,
-        InputOptions(config.latin_normalize, config.strip_tone_digits), input_unit=acoustic.input_unit)
+        InputOptions(config.latin_normalize, config.strip_tone_digits), input_unit=acoustic.input_unit, resources=acoustic.input_resources)
+    if acoustic.input_unit == 'kana_phoneme':
+        from .karatimer_input import select_nest_lines, retain_nest_lines
+        kept = select_nest_lines(acoustic.timing_evidence, request, tokens, ranges)
+        tokens, ranges = retain_nest_lines(request, tokens, ranges, problems, kept)
     concat,frames,lp=acoustic.mapping,acoustic.frames,acoustic.log_probabilities
     execution={'adoption_policy':'proposed_endpoints_only; null_means_no_new_suggestion','route':'japanese',
         'profile':INPUT_VERSION if encoder is None else 'custom-encoder','ctc':CTC_VERSION,'config':asdict(config),
@@ -196,6 +201,14 @@ def decode_japanese(acoustic: AcousticResult, request: JapaneseAlignmentRequest,
             execution['first_pass_score']=score
         except NoFeasiblePath:
             reason='no_feasible_path'
+    if spans is not None and acoustic.input_unit == 'kana_phoneme' and len(kept) == len(request.lines):
+        selected = select_nest_lines(acoustic.timing_evidence, request, tokens, ranges, spans)
+        if selected != kept:
+            tokens, ranges = retain_nest_lines(request, tokens, ranges, problems, selected)
+            options['token_lines'] = [l.line_id for l in request.lines for u in l.units for _ in range(*ranges[u.unit_id])]
+            spans, score = decode(lp, tokens, **options)
+            first = tuple(spans)
+            execution['first_pass_score'] = score
     if spans is not None and config.hint_mode=='auto':
         from .calibration import calibrate
         checkpoint(cancel,event_sink,'calibration')
@@ -211,7 +224,7 @@ def decode_japanese(acoustic: AcousticResult, request: JapaneseAlignmentRequest,
                 calibration['reason']='second_pass_infeasible'
     checkpoint(cancel)
     return DecodeResult(request,tuple(tokens),dict(acoustic.vocabulary),acoustic.blank_id,acoustic.special_tokens,lp.shape[1],ranges,texts,problems,first,tuple(spans) if spans is not None else None,
-        len(lp),frames,concat,acoustic.original_duration,execution,calibration,reason)
+        len(lp),frames,concat,acoustic.original_duration,execution,calibration,reason,acoustic.timing_evidence,acoustic.timing_segments)
 
 
 def finalize_japanese(decoded: DecodeResult, *, completion=True, cancel=None,event_sink=None):
@@ -235,6 +248,9 @@ def finalize_japanese(decoded: DecodeResult, *, completion=True, cancel=None,eve
     issues=[JapaneseIssue('request','partial_targets')] if any(v!='profile_hold' for v in decoded.problems.values()) else []
     checkpoint(cancel)
     if event_sink is not None:event_sink(ProgressEvent('japanese','completed'))
+    if decoded.timing_evidence is not None:
+        from .karatimer_timing import finalize_native_units
+        units = finalize_native_units(decoded, units)
     return _result(request,units,execution,dict(decoded.calibration),issues)
 
 

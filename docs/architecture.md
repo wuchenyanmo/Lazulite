@@ -54,7 +54,11 @@
 - `open_backend(path, device=...)` 自动选择对应后端：
   - `NextFireBackend`：Hugging Face Wav2Vec2 CTC 目录（含 `config.json`、`preprocessor_config.json`、`vocab.json` 与权重文件）。
   - `MMSFABackend`：TorchAudio `MMS_FA` 目录，通过 `alignment-model.json` 声明 `{"type": "torchaudio-mms-fa", "weights": "model.pt"}`。
-- 两者共用 20 秒核心块加前后 2 秒上下文的分块推理流程。`MMS_FA` 作为通用模型通常会出现词尾时间偏早，建议在上游后处理中配合静音检测延长结束时间。
+  - `RomajiASRBackend`：原版 Singing HuBERT 的本地目录，保留 −20 ms 帧映射，推荐外部延长。
+  - `KaratimerRomajiBackend` / `KaratimerNestBackend`：由 `alignment-model.json` 的类型与 `version=2.0` 识别独立模型包，显示名与目录名分开。前者在同一次 HuBERT 编码上计算 CTC 和歌声输出，CTC 帧不偏移；后者独立使用 NEST 主路的假名、英文、歌声和元音输出。
+- NextFire、MMS_FA、原版 RomajiASR 与 Karatimer RomajiASR 共用 20 秒核心块和两侧 2 秒上下文。NEST 沿用 14 秒窗口、10 秒步长，对重叠窗口取平均。
+- `finalize_japanese` 将两种 Karatimer 模型的内置尾音处理写入 `proposed_timing`，保留原始 `raw_timing` 和 CTC 字符路径供声学审计。Karatimer RomajiASR 只将对象起点提前 20 ms。歌声证据与原始人声段边界随显式阶段文件保存。
+- 模型描述中的 `supports_smart_extend` 和 `recommended_smart_extend` 分别表示外部延长能力与推荐值。两种 Karatimer 模型的外部延长能力关闭。`MMS_FA` 通常会出现词尾时间偏早，推荐在调用方配合音符链或 RMS 延长结束时间。
 
 ### 可选软代价与接缝代价
 

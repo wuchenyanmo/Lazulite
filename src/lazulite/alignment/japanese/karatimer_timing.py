@@ -1,0 +1,152 @@
+"""Native singing-head tails on the original audio clock, separate from CTC evidence."""
+import numpy as np
+
+VOWELS = {c: i for i, row in enumerate(("", "あかさたなはまやらわがざだばぱぁゃ", "いきしちにひみりぎじぢびぴぃ",
+          "うくすつぬふむゆるぐずづぶぷぅゅ", "えけせてねへめれげぜでべぺぇ", "おこそとのほもよろをごぞどぼぽぉょ", "ん", "っ")) for c in row}
+
+
+def original_evidence(decoded):
+    evidence = decoded.timing_evidence
+    count = int(round(decoded.original_duration * 50))
+    result = {key: np.zeros((count, value.shape[1]), np.float32) for key, value in evidence.items()}
+    for piece in decoded.mapping.pieces:
+        a = round(piece.source_start / 320)
+        b = min(count, round(piece.source_end / 320))
+        indexes = np.arange(a, b) + round((piece.concat_start - piece.source_start) / 320)
+        for key, value in evidence.items():
+            if len(value):
+                result[key][a:b] = value[np.clip(indexes, 0, len(value) - 1)]
+    return result
+
+
+def singing_timings(raw, line_ids, segments, voice, *, romaji=False, vowels=None, texts=None):
+    """Milliseconds in/out; corrected starts never alter the original CTC tail anchor."""
+    rows = list(raw)
+    corrected = {}
+    for key, (a, b) in raw.items():
+        lower = next((lo for lo, hi in segments if lo <= a < hi), a)
+        english = texts is not None and bool(texts[key]) and texts[key].split()[-1].isascii()
+        corrected[key] = (max(lower, a - (20 if romaji else 0 if english else 10)),
+                          b if romaji or english else max(a + 1, b - 10))
+    active, ending = voice.T
+    result, previous_vowel = {}, 1
+    for i, key in enumerate(rows):
+        a, b = corrected[key]
+        nxt = rows[i + 1] if i + 1 < len(rows) else None
+        follow = corrected[nxt][0] if nxt else segments[-1][1]
+        same = nxt is not None and line_ids[nxt] == line_ids[key]
+        cap = min(follow, next((hi for _, hi in segments if hi >= b), segments[-1][1]))
+        english, vowel = False, 0
+        if vowels is not None:
+            text = (texts or {})[key]
+            symbols = text.split()
+            english = bool(symbols) and symbols[-1].isascii()
+            if symbols:
+                char = symbols[-1]
+                vowel = previous_vowel if char == 'ー' else VOWELS.get(char, 0)
+                if vowel > 0:
+                    previous_vowel = vowel
+            # NEST has no fixed Japanese start lag on English targets.
+            if english:
+                a = raw[key][0]
+        close = b
+        if same and follow - b <= 220:
+            close = follow
+        elif cap > b:
+            first = round(b / 20)
+            limit = min(len(active), round(cap / 20))
+            stop = min(limit, first + 400)
+            threshold = .55 if same else .65
+            local = active[max(0, first - 1):max(first + 1, min(stop, first + 5))]
+            level = float(local.max()) if first < len(active) and len(local) else .5
+            if level < threshold:
+                threshold = max(.15, .65 * level)
+            last, dip = first, 0
+            for frame in range(first, stop):
+                signal = active[frame]
+                if vowels is not None and not english and vowel > 0:
+                    sounding = 1 - vowels[frame, 0]
+                    match = vowels[frame, vowel] / max(1e-4, float(sounding))
+                    signal = .75 * signal + .25 * sounding * (.4 + .6 * match)
+                if signal >= threshold:
+                    last, dip = frame + 1, 0
+                else:
+                    dip += 1
+                    if dip == 3:
+                        break
+            if dip < 3 and stop == limit and same:
+                close = follow
+            else:
+                if last > first:
+                    lo, hi = max(first, last - 3), min(stop, last + 4)
+                    if hi > lo:
+                        peak = lo + int(np.argmax(ending[lo:hi]))
+                        if ending[peak] >= .35:
+                            last = peak + 1
+                close = last * 20 + (10 if english else 20)
+        end = min(cap, max(b, close))
+        if a < end:
+            result[key] = (a, end)
+    return result
+
+
+def native_object_timings(timings, mapping, decoded, result, *, segments):
+    """RomajiASR extends editor objects; NEST extends native units before their envelope."""
+    kind = decoded.execution['backend']['adapter']
+    if not kind.startswith('karatimer-'):
+        return timings
+    evidence = original_evidence(decoded)
+    segments = [(round(s.core_start * 1000), round(s.core_end * 1000)) for s in segments]
+    if kind == 'karatimer-nest':
+        raw = {u.unit_id: (round(u.raw_timing.start.time * 1000), round(u.raw_timing.end.time * 1000))
+               for u in result.units if u.raw_timing.start and u.raw_timing.end and not u.crosses_removed_gap}
+        lines = {u.unit_id: u.line_id for u in result.units}
+        intervals = singing_timings(raw, lines, segments, evidence['voice'], vowels=evidence['vowels'], texts=decoded.texts)
+        corrected = {}
+        for item in mapping:
+            if item['unit_id'] in intervals:
+                a, b = intervals[item['unit_id']]
+                old = corrected.get(item['object_id'], (a, b))
+                corrected[item['object_id']] = (min(a, old[0]), max(b, old[1]))
+    else:
+        raw = {key: (round(value['start']['time'] * 1000), round(value['end']['time'] * 1000))
+               for key, value in timings.items() if value['start'] and value['end']}
+        lines = {m['object_id']: m['line_id'] for m in mapping}
+        corrected = singing_timings(raw, lines, segments, evidence['voice'], romaji=True)
+    return {key: {'start': {'time': a / 1000, 'source': 'model_singing_head'},
+                  'end': {'time': b / 1000, 'source': 'model_singing_head'}} for key, (a, b) in corrected.items()}
+
+
+def finalize_native_units(decoded, units):
+    """Expose native candidates in proposed timings while retaining raw CTC traces."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from lazulite.models.japanese import Timing, Endpoint
+    groups = {u.unit_id: u.input_group or u.unit_id for l in decoded.request.lines for u in l.units}
+    mapping = [{'object_id': groups[u.unit_id], 'unit_id': u.unit_id, 'line_id': u.line_id} for u in units]
+    timing = {}
+    members = {}
+    for u in units:
+        if u.proposed_timing.start is None or u.proposed_timing.end is None:
+            continue
+        key = groups[u.unit_id]
+        members.setdefault(key, []).append(u.unit_id)
+        a, b = u.proposed_timing.start.time, u.proposed_timing.end.time
+        old = timing.get(key)
+        timing[key] = {'start': {'time': min(a, old['start']['time']) if old else a},
+                       'end': {'time': max(b, old['end']['time']) if old else b}}
+    result = native_object_timings(timing, mapping, decoded, SimpleNamespace(units=units),
+                                  segments=[SimpleNamespace(core_start=a,core_end=b) for a,b in decoded.timing_segments])
+    output = []
+    for u in units:
+        key = groups[u.unit_id]
+        if key not in result or u.unit_id not in members.get(key, ()):
+            output.append(replace(u, proposed_timing=Timing()))
+            continue
+        a, b = (result[key][side]['time'] for side in ('start','end'))
+        first, last = members[key][0], members[key][-1]
+        start = a if u.unit_id == first else max(a, min(b - .001, u.proposed_timing.start.time))
+        end = b if u.unit_id == last else min(b, max(a + .001, u.proposed_timing.end.time))
+        start = min(start, end - .001)
+        output.append(replace(u, proposed_timing=Timing(Endpoint(start,'model_singing_head',(key,)),Endpoint(end,'model_singing_head',(key,)))))
+    return tuple(output)

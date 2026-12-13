@@ -83,7 +83,7 @@ def _source_time(cache, frame):
 
 
 def _joined(values, input_unit):
-    return (' ' if input_unit == 'mora_token' else '').join(filter(None, values))
+    return (' ' if input_unit in ('mora_token', 'kana_phoneme') else '').join(filter(None, values))
 
 
 def _greedy(cache, indices):

@@ -141,7 +141,7 @@ def model_texts(readings, options=InputOptions(), groups=None):
 
 
 def target_symbols(text, input_unit):
-    return text.split() if input_unit == 'mora_token' else list(text)
+    return text.split() if input_unit in ('mora_token', 'kana_phoneme') else list(text)
 
 
 def _mora_texts(readings, vocabulary, options):
@@ -152,14 +152,18 @@ def _mora_texts(readings, vocabulary, options):
                     for piece in reading_pieces(reading, options, input_unit='mora_token')))) for reading in readings]
 
 
-def profile_request(request, vocabulary, blank, special_tokens=(), encoder=None, options=InputOptions(), *, input_unit='char'):
+def profile_request(request, vocabulary, blank, special_tokens=(), encoder=None, options=InputOptions(), *, input_unit='char', resources=None):
     texts, tokens, ranges, problems = {}, [], {}, {}
     vocab_ids = set(vocabulary.values())
     special_set = set(special_tokens)
     for line in request.lines:
         readings = [u.reading for u in line.units]
-        values = (_mora_texts(readings, vocabulary, options) if input_unit == 'mora_token'
-                  else model_texts(readings, options, [u.input_group or u.unit_id for u in line.units]))
+        if input_unit == 'kana_phoneme':
+            from .karatimer_input import nest_texts
+            values = nest_texts(readings, options, resources)
+        else:
+            values = (_mora_texts(readings, vocabulary, options) if input_unit == 'mora_token'
+                      else model_texts(readings, options, [u.input_group or u.unit_id for u in line.units]))
         for u, text in zip(line.units, values):
             texts[u.unit_id] = text
             begin = len(tokens)
@@ -176,9 +180,9 @@ def profile_request(request, vocabulary, blank, special_tokens=(), encoder=None,
     return texts, tokens, ranges, problems
 
 
-def prepare_input(request, vocabulary, blank, special_tokens=(), options=InputOptions(), *, input_unit='char'):
+def prepare_input(request, vocabulary, blank, special_tokens=(), options=InputOptions(), *, input_unit='char', resources=None):
     internal, origins = split_request(request, options, input_unit=input_unit)
-    texts, tokens, ranges, problems = profile_request(internal, vocabulary, blank, special_tokens, options=options, input_unit=input_unit)
+    texts, tokens, ranges, problems = profile_request(internal, vocabulary, blank, special_tokens, options=options, input_unit=input_unit, resources=resources)
     return {'request': internal, 'origins': origins, 'texts': texts, 'tokens': tokens, 'ranges': ranges,
             'problems': problems, 'version': VERSION,
             'unknown_characters': {uid: sorted({c for c in target_symbols(text, input_unit) if c not in vocabulary or c in special_tokens or vocabulary.get(c) == blank}) for uid, text in texts.items() if uid in problems}}

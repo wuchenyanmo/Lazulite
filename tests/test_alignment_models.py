@@ -17,7 +17,7 @@ def test_model_inspection_is_lightweight_and_confines_weights(tmp_path):
         with pytest.raises(ValueError): describe_model(tmp_path)
 
 
-@pytest.mark.parametrize('normalize,strip,expected',[(True,True,['ga','k','ka','', 'nei','lu']), (True,False,['ga','k','ka','','nei55','lu']), (False,True,['ｶﾞ','っ','か','ー','nei','lǜ']), (False,False,['ｶﾞ','っ','か','ー','nei55','lǜ'])])
+@pytest.mark.parametrize('normalize,strip,expected',[(True,True,['ga','k','ka','', 'nei','lu']), (True,False,['ga','k','ka','','nei55','lu']), (False,True,['ｶﾞ','っ','か','ー','nei55','lǜ']), (False,False,['ｶﾞ','っ','か','ー','nei55','lǜ'])])
 def test_input_switches_and_context(normalize,strip,expected):
     assert model_texts(['ｶﾞ','っ','か','ー','nei55','lǜ'],InputOptions(normalize,strip))==expected
 
@@ -32,7 +32,7 @@ def test_mixed_input_mapping_and_unknowns():
     unstripped=prepare_input(req,MMS_VOCAB,0,('-',),InputOptions(True,False))
     assert unstripped['texts']=={'u/piece/0':'ga','u/piece/1':'nei214'}
     assert unstripped['unknown_characters']['u/piece/1']==['1','2','4']
-    assert model_texts(['nei214 hou55'],InputOptions(False,True))==['neihou']
+    assert model_texts(['nei214 hou55'],InputOptions(False,True))==['nei214hou55']
 
 
 def test_tone_stripping_does_not_treat_script_boundaries_as_whitespace():

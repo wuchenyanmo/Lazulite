@@ -69,7 +69,7 @@ result = finalize_japanese(decoded)
 ```
 
 - 默认使用 Demucs 分离时，可将 `BSKaraokeSeparator` 替换为 `DemucsSeparator(DemucsConfig(device="cpu"))`；如果已经有分离好的人声文件，可直接调用 `prepare_existing_vocals(decode_native_audio("vocals.wav"))`。
-- `open_backend` 会自动识别本地目录是 Hugging Face Wav2Vec2 CTC 模型（如 NextFire）还是 TorchAudio `MMS_FA` 模型。
+- `open_backend` 自动识别本地 Wav2Vec2 CTC（如 NextFire）、原版 RomajiASR HuBERT、TorchAudio `MMS_FA`，以及带类型声明的独立 Karatimer RomajiASR / NEST v2.0 模型包。两种 Karatimer 模型在 `finalize_japanese` 内完成歌声尾音处理，模型目录提供各自的数据与许可。
 - 行级对齐入口为 `AlignmentPipeline(transcriber=WhisperBackend(...)).run_prepared(prepared, document)`。
 
 ### 命令行

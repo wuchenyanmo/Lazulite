@@ -42,6 +42,9 @@ class AcousticResult:
     rest: np.ndarray | None = None
     description: dict = field(default_factory=dict)
     special_tokens: tuple[str, ...] = ()
+    timing_evidence: dict | None = None
+    input_resources: dict | None = None
+    timing_segments: tuple[tuple[float, float], ...] = ()
 
     @property
     def input_unit(self):
@@ -86,6 +89,8 @@ class DecodeResult:
     execution: dict
     calibration: dict
     reason: str | None = None
+    timing_evidence: dict | None = None
+    timing_segments: tuple[tuple[float, float], ...] = ()
 
     def __post_init__(self):
         if (type(self.frame_count) is not int or self.frame_count < 0 or
