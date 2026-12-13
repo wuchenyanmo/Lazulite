@@ -53,8 +53,12 @@ def fuse_timings(
     predictions: Mapping[str, Mapping[str, Interval]],
     segments: Sequence[Interval],
     notes: Sequence[Interval] = (),
+    *,
+    interpolation_segments: Sequence[Interval] | None = None,
 ):
     """Fuse one ordered vocal stream, returning timings and per-object review evidence."""
+    if interpolation_segments is None:
+        interpolation_segments = segments
     if not segments:
         return {}, [
             dict(
@@ -98,7 +102,8 @@ def fuse_timings(
                 )
         a, b = ends
         if b <= a:
-            a, b = next(iter(pairs.values()))
+            model, (a, b) = next(iter(pairs.items()))
+            detail["contributors"] = {"start": [model], "end": [model]}
             detail["reasons"].append("invalid_interval")
         if a < last + 10:
             a = last + 10
@@ -116,22 +121,24 @@ def fuse_timings(
         if cap is None:
             continue
         end = min(max(b, a + 1), limit, cap)
+        if b <= a:
+            review[item.id]["reasons"].append("forced_1ms")
         if end != b:
             review[item.id]["reasons"].append("end_constraint")
         if a < end:
             result[item.id] = (a, end)
             limit = a
 
-    def space(i, j):
+    def space(i, j, ranges):
         prev = next((result[t.id] for t in reversed(targets[:i]) if t.id in result), None)
         lo = max(prev[0] + 10, prev[1]) if prev else 0
         hi = next((result[t.id][0] for t in targets[j:] if t.id in result), segments[-1][1])
-        return [(max(lo, a), min(hi, b)) for a, b in segments if min(hi, b) > max(lo, a)]
+        return [(max(lo, a), min(hi, b)) for a, b in ranges if min(hi, b) > max(lo, a)]
 
     for i, item in enumerate(targets):
         if item.id in result:
             continue
-        windows = space(i, i + 1)
+        windows = space(i, i + 1, segments)
         options = [("candidate_clip", p) for p in votes[i].values()]
         if item.previous:
             options.append(("previous", item.previous))
@@ -156,7 +163,9 @@ def fuse_timings(
         i, j = block[0], block[-1] + 1
         left = i > 0 and targets[i - 1].line_id == targets[i].line_id
         right = j < len(targets) and targets[j - 1].line_id == targets[j].line_id
-        windows = [(a, b) for a, b in space(i, j) if b - a >= 10 * len(block)]
+        windows = [
+            (a, b) for a, b in space(i, j, interpolation_segments) if b - a >= 10 * len(block)
+        ]
         same_line = targets[i].line_id == targets[j - 1].line_id
         window = _window(windows, notes, left, right, len(block)) if same_line and (left or right) else None
         for n, index in enumerate(block):

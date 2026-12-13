@@ -31,3 +31,33 @@ def test_consecutive_gaps_need_a_single_line_and_a_vocal_segment():
     leaves[2:] = [Target(k, "other") for k in "cd"]
     assert fuse_timings(leaves, {"r": axis}, [(0, 300)])[0] == axis
     assert fuse_timings(leaves, {"r": axis}, [])[0] == {}
+
+
+def test_start_order_forced_minimum_is_flagged_without_retiming():
+    predictions = {
+        "r": {"a": (30553, 30573), "b": (30573, 30593)},
+        "m": {"a": (30613, 30673), "b": (30673, 30713)},
+    }
+    result, review = fuse_timings([Target("a", "l"), Target("b", "l")], predictions, [(27533, 34900)])
+    assert result == {"a": (30583, 30593), "b": (30593, 30594)}
+    assert [r["object_id"] for r in review if "forced_1ms" in r["reasons"]] == ["b"]
+
+
+def test_uncropped_predictions_and_previous_survive_but_gaps_need_vocals():
+    targets = [Target("a", "l"), Target("b", "l"), Target("c", "l"), Target("d", "l", (11000, 11100))]
+    axis = {"a": (50, 200), "c": (10000, 10150)}
+    for vocals in ([], [(100, 200), (10000, 10100)]):
+        result, review = fuse_timings(
+            targets, {"r": axis, "n": axis}, [(0, 12000)], interpolation_segments=vocals
+        )
+        assert result == {**axis, "d": (11000, 11100)}
+        assert review[0]["object_id"] == "b" and review[0]["reasons"] == ["no_legal_space"]
+
+
+def test_pair_fallback_reports_both_endpoints_from_priority_model():
+    predictions = {"r": {"a": (1000, 2000)}, "n": {"a": (0, 700)}, "m": {"a": (300, 710)}}
+    result, (detail,) = fuse_timings([Target("a", "l")], predictions, [(0, 2500)])
+    assert result["a"] == (1000, 2000)
+    assert detail["contributors"] == {"start": ["r"], "end": ["r"]}
+    assert "invalid_interval" in detail["reasons"]
+    assert detail["candidates_ms"] == {k: v["a"] for k, v in predictions.items()}
