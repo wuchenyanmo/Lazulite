@@ -118,7 +118,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 NEST encoder: sbintuitions/nest-ja-0.6b
 https://huggingface.co/sbintuitions/nest-ja-0.6b
-Encoder adapted through the Karatimer v2.0 single reader.
+Encoder adapted through the Karatimer v2.2.1 single reader.
 
 MIT License
 

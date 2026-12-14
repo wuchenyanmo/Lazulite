@@ -1,4 +1,7 @@
 """Native singing-head tails on the original audio clock, separate from CTC evidence."""
+from functools import lru_cache
+import json
+from pathlib import Path
 import numpy as np
 
 VOWELS = {c: i for i, row in enumerate(("", "あかさたなはまやらわがざだばぱぁゃ", "いきしちにひみりぎじぢびぴぃ",
@@ -91,6 +94,117 @@ def singing_timings(raw, line_ids, segments, voice, *, romaji=False, vowels=None
     return result
 
 
+@lru_cache(maxsize=8)
+def _sustain_weights(path_str, mtime_ns, size):
+    try:
+        weights = json.loads(Path(path_str).read_text(encoding='utf-8'))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f'karatimer-nest: failed to read sustain.json: {path_str}') from exc
+    if not isinstance(weights, dict):
+        raise ValueError('karatimer-nest: sustain.json must contain a JSON object')
+    expected = {'0.weight': (24, 36), '0.bias': (24,), '2.weight': (1, 24), '2.bias': (1,)}
+    arrays = {}
+    for key, shape in expected.items():
+        if key not in weights:
+            raise ValueError(f'karatimer-nest: sustain.json missing tensor {key}')
+        try:
+            arr = np.asarray(weights[key], dtype=np.float32)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f'karatimer-nest: sustain.json invalid tensor {key}') from exc
+        if arr.shape != shape or not np.isfinite(arr).all():
+            raise ValueError(f'karatimer-nest: sustain.json invalid tensor {key}')
+        arrays[key] = arr
+    return arrays['0.weight'].T, arrays['0.bias'], arrays['2.weight'].T, arrays['2.bias']
+
+
+def _load_sustain(sustain_path):
+    if not sustain_path:
+        raise ValueError('karatimer-nest: sustain.json path is required')
+    path = Path(sustain_path)
+    try:
+        state = path.stat()
+    except OSError as exc:
+        raise ValueError(f'karatimer-nest: missing sustain.json: {sustain_path}') from exc
+    if not path.is_file():
+        raise ValueError(f'karatimer-nest: missing sustain.json: {sustain_path}')
+    return _sustain_weights(str(path), state.st_mtime_ns, state.st_size)
+
+
+def sustain_timings(raw, segments, voice, vowels, texts, sustain_path, *, duration_ms=None):
+    """Apply NEST sustain.json MLP in pure NumPy over unit raw CTC spans."""
+    rows = list(raw)
+    if not rows or len(voice) == 0:
+        return {}
+    w0_t, b0, w2_t, b2 = _load_sustain(sustain_path)
+    total_ms = float(len(voice) * 20 if duration_ms is None else duration_ms)
+    end_limit = float(segments[-1][1]) if segments else total_ms
+    starts = np.zeros(len(rows), dtype=np.float64)
+    ends = np.zeros(len(rows), dtype=np.float64)
+    is_en = np.zeros(len(rows), dtype=np.float32)
+    vowel_ids = np.zeros(len(rows), dtype=np.int64)
+    caps = np.zeros(len(rows), dtype=np.float64)
+    prev_start = -10.0
+    prev_vowel = 1
+
+    for i, key in enumerate(rows):
+        a, b = raw[key]
+        lower = next((lo for lo, hi in segments if lo <= a < hi), a)
+        upper = next((hi for lo, hi in segments if lo <= a < hi), end_limit)
+        symbols = (texts or {}).get(key, '').split()
+        en = bool(symbols) and symbols[-1].isascii()
+        s = max(prev_start + 10.0, float(lower), float(a - (0 if en else 10)))
+        prev_start = s
+        e = float(b if en else max(s + 1.0, b - 10))
+        starts[i] = s
+        ends[i] = e
+        is_en[i] = 1.0 if en else 0.0
+        caps[i] = float(upper)
+        if not en and symbols:
+            ch = symbols[-1]
+            v = prev_vowel if ch == 'ー' else VOWELS.get(ch, 0)
+            if v > 0:
+                prev_vowel = v
+            vowel_ids[i] = v
+
+    following = np.minimum(np.r_[starts[1:], total_ms], caps)
+    earliest = np.minimum(following, np.maximum(ends, starts + 10.0))
+    counts = np.ceil(np.maximum(0.0, np.minimum(following - earliest, 8000.0)) / 20.0).astype(int)
+    owner = np.repeat(np.arange(len(rows)), counts)
+    if len(owner) > 0:
+        step = np.arange(len(owner)) - (counts.cumsum() - counts)[owner]
+        left = earliest[owner] + step * 20.0
+        right = np.minimum(left + 20.0, following[owner])
+        middle = (left + right) / 2.0
+        singing, ending = voice[:, 0], voice[:, 1]
+        frames = (np.rint(middle / 20.0).astype(int)[:, None] + np.arange(-4, 4)).clip(0, len(singing) - 1)
+        vowel = vowel_ids[owner, None]
+        inputs = np.column_stack((
+            is_en[owner],
+            np.exp((starts[owner] - middle) / 200.0),
+            np.exp((earliest[owner] - middle) / 100.0),
+            np.exp((middle - following[owner]) / 100.0),
+            singing[frames],
+            ending[frames],
+            1.0 - vowels[frames, 0],
+            vowels[frames, vowel] * (vowel > 0),
+        )).astype(np.float32)
+        hidden = (inputs @ w0_t + b0).astype(np.float64)
+        hidden = (hidden / (1.0 + np.exp(-np.clip(hidden, -80.0, 80.0)))).astype(np.float32)
+        sustained = (hidden @ w2_t + b2).squeeze(1) > 0.0
+        failed = np.flatnonzero(~sustained)
+        stop = np.full(len(rows), len(owner))
+        np.minimum.at(stop, owner[failed], failed)
+        kept = np.arange(len(owner)) < stop[owner]
+        np.maximum.at(earliest, owner[kept], right[kept])
+
+    result = {}
+    for i, key in enumerate(rows):
+        a_ms, b_ms = round(float(starts[i])), round(float(earliest[i]))
+        if a_ms < b_ms:
+            result[key] = (a_ms, b_ms)
+    return result
+
+
 def native_object_timings(timings, mapping, decoded, result, *, segments):
     """RomajiASR extends editor objects; NEST extends native units before their envelope."""
     kind = decoded.execution['backend']['adapter']
@@ -101,8 +215,14 @@ def native_object_timings(timings, mapping, decoded, result, *, segments):
     raw_units = {u.unit_id: (round(u.raw_timing.start.time * 1000), round(u.raw_timing.end.time * 1000))
                  for u in result.units if u.raw_timing.start and u.raw_timing.end and not u.crosses_removed_gap}
     if kind == 'karatimer-nest':
-        lines = {u.unit_id: u.line_id for u in result.units}
-        intervals = singing_timings(raw_units, lines, segments, evidence['voice'], vowels=evidence['vowels'], texts=decoded.texts)
+        backend_info = decoded.execution['backend']
+        sustain_path = backend_info.get('sustain')
+        if sustain_path is None and 'model_path' in backend_info:
+            sustain_path = str(Path(backend_info['model_path']) / 'sustain.json')
+        intervals = sustain_timings(
+            raw_units, segments, evidence['voice'], evidence['vowels'], decoded.texts,
+            sustain_path, duration_ms=decoded.original_duration * 1000.0,
+        )
         corrected = {}
         for item in mapping:
             if item['unit_id'] in intervals:

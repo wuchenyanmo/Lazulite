@@ -37,7 +37,7 @@ def reading_pieces(reading, options=InputOptions(), *, input_unit='char'):
 
     def separates(index):
         char = reading[index]
-        if input_unit in ('mora_token', 'kana_phoneme') and char in "'’" and 0 < index < len(reading)-1:
+        if input_unit in ('mora_token', 'kana_phoneme', 'syllable_phoneme') and char in "'’‘" and 0 < index < len(reading)-1:
             left, right = reading[index-1], reading[index+1]
             if left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
                 return False
@@ -98,7 +98,7 @@ def split_request(request, options=InputOptions(), *, input_unit='char'):
         units = []
         for unit in line.units:
             pieces = reading_pieces(unit.reading, options, input_unit=input_unit)
-            if input_unit == 'mora_token' and options.latin_normalize and not is_hold(to_hiragana(unit.reading.strip())):
+            if input_unit in ('mora_token', 'syllable_phoneme') and options.latin_normalize and not is_hold(to_hiragana(unit.reading.strip())):
                 pieces = [piece for piece in pieces if not is_hold(to_hiragana(piece[0]))]
             for i, (text, a, b, kana) in enumerate(pieces):
                 uid = unit.unit_id if len(pieces) == 1 else f'{unit.unit_id}/piece/{i}'
@@ -141,7 +141,7 @@ def model_texts(readings, options=InputOptions(), groups=None):
 
 
 def target_symbols(text, input_unit):
-    return text.split() if input_unit in ('mora_token', 'kana_phoneme') else list(text)
+    return text.split() if input_unit in ('mora_token', 'kana_phoneme', 'syllable_phoneme') else list(text)
 
 
 def _mora_texts(readings, vocabulary, options):
@@ -161,6 +161,9 @@ def profile_request(request, vocabulary, blank, special_tokens=(), encoder=None,
         if input_unit == 'kana_phoneme':
             from .karatimer_input import nest_texts
             values = nest_texts(readings, options, resources)
+        elif input_unit == 'syllable_phoneme':
+            from .karatimer_input import romaji_v221_texts
+            values = romaji_v221_texts(readings, options, resources)
         else:
             values = (_mora_texts(readings, vocabulary, options) if input_unit == 'mora_token'
                       else model_texts(readings, options, [u.input_group or u.unit_id for u in line.units]))

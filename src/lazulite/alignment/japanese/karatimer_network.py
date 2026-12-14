@@ -1,4 +1,4 @@
-"""Karatimer v2.0 single NEST reader and singing heads (fixed 9fdd56e)."""
+"""Karatimer v2.2.1 single NEST reader and singing heads."""
 import math
 import numpy as np
 import torch
@@ -30,8 +30,8 @@ class Head(nn.Module):
 
 
 def voice_head(width):
-    # sung, (unused), ending
-    return Head(width, 192, 128, 3)
+    # singing, ending
+    return Head(width, 192, 128, 2)
 
 
 def english_head(width):
@@ -124,8 +124,8 @@ class Encoder(nn.Module):
         super().__init__()
         self.subsample = nn.Sequential(
             nn.Conv2d(1, 256, 3, 2, 1), nn.ReLU(),
-            nn.Conv2d(256, 256, 3, 2, 1, groups=256), nn.Conv2d(256, 256, 1), nn.ReLU(),
-            nn.Conv2d(256, 256, 3, 2, 1, groups=256), nn.Conv2d(256, 256, 1), nn.ReLU(),
+            nn.Conv2d(256, 256, 3, 2, 1, groups=256, bias=False), nn.Conv2d(256, 256, 1), nn.ReLU(),
+            nn.Conv2d(256, 256, 3, 2, 1, groups=256, bias=False), nn.Conv2d(256, 256, 1), nn.ReLU(),
         )
         self.project = nn.Linear(2560, WIDTH)
         self.blocks = nn.ModuleList(Block() for _ in range(24))
@@ -137,14 +137,10 @@ class Encoder(nn.Module):
         x = self.project(x.transpose(1, 2).reshape(batch, frames, channels * bins))
         center = self.positions.size(1) // 2 + 1
         positions = self.positions[:, center - frames:center + frames - 1].to(dtype=x.dtype).expand(batch, -1, -1)
-        lengths = valid.sum(-1).to(dtype=torch.int)
-        for _ in range(3):
-            lengths = torch.div(lengths + 2 - 3, 2, rounding_mode="floor") + 1
-        keep = torch.arange(frames, device=valid.device) < lengths.clamp_min(0).to(dtype=torch.int)[:, None]
-        keep = keep.unsqueeze(1).expand(-1, frames, -1)
-        keep = (keep & keep.transpose(1, 2)).unsqueeze(1)
-        masked = keep.squeeze(1).logical_not()[:, :, :frames].unsqueeze(1)
-        padded = torch.all(~keep, dim=-1)
+        lengths = (valid.sum(-1) + 7) // 8
+        valid_mask = torch.arange(frames, device=x.device) < lengths[:, None]
+        padded = ~valid_mask[:, None, :]
+        masked = padded[:, :, :, None] | padded[:, :, None, :]
         for block in self.blocks:
             x = block(x, positions, masked, padded)
         return x
@@ -155,7 +151,6 @@ class MainReader(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.register_buffer("mel", torch.empty(80, 257))
         self.encoder = Encoder()
         self.upsample = nn.Sequential(nn.Conv1d(WIDTH, 256, 3, padding=1), nn.GroupNorm(8, 256), nn.GELU())
         self.kana = nn.Linear(256, 83)
@@ -176,7 +171,7 @@ class MainReader(nn.Module):
         spectrum = torch.stft(audio, 512, hop_length=160, win_length=400, center=True, window=window,
                               return_complex=True, pad_mode="constant")
         power = torch.sqrt(torch.view_as_real(spectrum).pow(2).sum(-1)).pow(2.0)
-        x = torch.log(self.mel @ power + 2**-24).permute(0, 2, 1)
+        x = torch.log(self.mel.to(dtype=power.dtype) @ power + 2**-24).permute(0, 2, 1)
         lengths = torch.floor_divide(lengths + 512 - 512, 160)
         # per-band mean and deviation over the valid frames
         x = x.transpose(1, 2)

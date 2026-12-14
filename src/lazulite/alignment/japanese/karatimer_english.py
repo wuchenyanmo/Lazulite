@@ -1,4 +1,4 @@
-"""Karatimer v2.0 English normalization, with package-owned pronunciation data."""
+"""Karatimer v2.2.1 English normalization, with package-owned pronunciation data."""
 import gzip
 import re
 from functools import lru_cache

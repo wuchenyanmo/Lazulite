@@ -1,4 +1,4 @@
-"""Karatimer v2.0 ordered line matching for short versions of songs."""
+"""Karatimer v2.2.1 ordered line matching for short versions of songs."""
 import numpy as np
 
 def edit_distance(a, b):

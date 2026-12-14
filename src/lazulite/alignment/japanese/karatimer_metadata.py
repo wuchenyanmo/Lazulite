@@ -1,46 +1,84 @@
-"""Data-only declarations for independently installed Karatimer v2.0 readers."""
+"""Data-only declarations for independently installed Karatimer v2.2.1 readers."""
+import math
 from .stages import FrameMap
 
 KANA = "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほまみむめもやゆよらりるれろわをんがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽぁぃぅぇぉっゃゅょゎー"
+KANA_ROMAJI = dict(zip(KANA, [
+    "a", "i", "u", "e", "o", "ka", "ki", "ku", "ke", "ko", "sa", "shi", "su", "se", "so", "ta", "chi",
+    "tsu", "te", "to", "na", "ni", "nu", "ne", "no", "ha", "hi", "fu", "he", "ho", "ma", "mi", "mu", "me",
+    "mo", "ya", "yu", "yo", "ra", "ri", "ru", "re", "ro", "wa", "o", "n", "ga", "gi", "gu", "ge", "go",
+    "za", "ji", "zu", "ze", "zo", "da", "ji", "zu", "de", "do", "ba", "bi", "bu", "be", "bo", "pa", "pi",
+    "pu", "pe", "po", "a", "i", "u", "e", "o", "t", "ya", "yu", "yo", "wa", "-",
+], strict=True))
+DIGRAPHS = {
+    "きゃ": "kya", "きゅ": "kyu", "きょ": "kyo", "ぎゃ": "gya", "ぎゅ": "gyu", "ぎょ": "gyo",
+    "しゃ": "sha", "しゅ": "shu", "しょ": "sho", "しぇ": "she", "じゃ": "ja", "じゅ": "ju",
+    "じょ": "jo", "じぇ": "je", "ちゃ": "cha", "ちゅ": "chu", "ちょ": "cho", "ちぇ": "che",
+    "にゃ": "nya", "にゅ": "nyu", "にょ": "nyo", "ひゃ": "hya", "ひゅ": "hyu", "ひょ": "hyo",
+    "びゃ": "bya", "びゅ": "byu", "びょ": "byo", "ぴゃ": "pya", "ぴゅ": "pyu", "ぴょ": "pyo",
+    "みゃ": "mya", "みゅ": "myu", "みょ": "myo", "りゃ": "rya", "りゅ": "ryu", "りょ": "ryo",
+    "ふぁ": "fa", "ふぃ": "fi", "ふぇ": "fe", "ふぉ": "fo", "てぃ": "ti", "でぃ": "di",
+    "とぅ": "tu", "どぅ": "du", "うぃ": "wi", "うぇ": "we", "うぉ": "wo",
+}
+SYLLABLES = tuple(dict.fromkeys([r for r in KANA_ROMAJI.values() if r != "-"] + list(DIGRAPHS.values())))
 PHONEMES = "AA AE AH AO AW AY EH ER EY IH IY OW OY UH UW B CH D DH F G HH JH K L M N NG P R S SH T TH V W Y Z ZH".split()
 NEST_VOCAB = {'<blank>': 0, **{c: i for i, c in enumerate(KANA, 1)},
               **{p: i for i, p in enumerate(PHONEMES, 83)}}
+ROMAJI_VOCAB = {'<blank>': 0, **{s: i for i, s in enumerate(SYLLABLES, 1)},
+                **{p: i for i, p in enumerate(PHONEMES, len(SYLLABLES) + 1)}}
+
+_SUSTAIN_SHAPES = {
+    '0.weight': (24, 36),
+    '0.bias': (24,),
+    '2.weight': (1, 24),
+    '2.bias': (1,),
+}
+
+
+def _is_finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _validate_sustain_json(sustain_path, _object_file):
+    weights = _object_file(sustain_path)
+    for key, shape in _SUSTAIN_SHAPES.items():
+        value = weights.get(key)
+        if len(shape) == 1:
+            valid = isinstance(value, list) and len(value) == shape[0] and all(_is_finite_number(x) for x in value)
+        else:
+            valid = (isinstance(value, list) and len(value) == shape[0]
+                     and all(isinstance(row, list) and len(row) == shape[1] and all(_is_finite_number(x) for x in row)
+                             for row in value))
+        if not valid:
+            raise ValueError(f'karatimer-nest: sustain.json missing or invalid tensor {key}')
 
 
 def describe_karatimer(path, declaration):
     from .backend import contained_file, _object_file, require_nonempty_weights
     kind = declaration['type']
-    if declaration.get('version') != '2.0':
-        raise ValueError(f'{kind}: expected upstream version 2.0')
+    if declaration.get('version') != '2.2.1':
+        raise ValueError(f'{kind}: expected upstream version 2.2.1')
     weights = require_nonempty_weights(contained_file(path, declaration.get('weights')), kind)
-    files = [path / 'alignment-model.json', weights]
+    english = contained_file(path, 'english.tsv.gz')
+    with english.open('rb') as stream:
+        if stream.read(2) != b'\x1f\x8b':
+            raise ValueError(f'{kind}: english.tsv.gz is not a gzip pronunciation resource')
+    files = [path / 'alignment-model.json', weights, english]
     if kind == 'karatimer-romajiasr':
-        # Same HuBERT layout and vocabulary; the split checkpoint has its own loader.
-        config = contained_file(path, 'config.json')
-        vocab_file = contained_file(path, 'phoneme_vocab.json')
-        cfg, vocab = _object_file(config), _object_file(vocab_file)
-        if (cfg.get('model_type') != 'hubert' or cfg.get('hidden_size') != 768
-                or cfg.get('vocab_size') != 161 or cfg.get('pad_token_id') != 0
-                or len(vocab) != 161 or set(vocab.values()) != set(range(161))
-                or vocab.get('<blank>') != 0 or not {'N', 'cl', '<unk>', 'SOS', 'EOS'} <= vocab.keys()
-                or cfg.get('conv_stride') != [5, 2, 2, 2, 2, 2, 2]
-                or cfg.get('conv_kernel') != [10, 3, 3, 3, 3, 2, 2]):
-            raise ValueError(f'{kind}: incompatible HuBERT configuration or 161-token vocabulary')
-        files.extend((config, vocab_file))
-        columns, unit, normalize = 161, 'mora_token', False
-        special = ('<blank>', '<unk>', 'SOS', 'EOS')
+        vocab, columns, unit, normalize = ROMAJI_VOCAB.copy(), 156, 'syllable_phoneme', False
+        special = ('<blank>',)
         frames = FrameMap(16000, 320, 400)
-    else:
-        english = contained_file(path, 'english.tsv.gz')
-        with english.open('rb') as stream:
-            if stream.read(2) != b'\x1f\x8b':
-                raise ValueError('karatimer-nest: english.tsv.gz is not a gzip pronunciation resource')
-        files.append(english)
+    elif kind == 'karatimer-nest':
+        sustain = contained_file(path, 'sustain.json')
+        _validate_sustain_json(sustain, _object_file)
+        files.append(sustain)
         vocab, columns, unit, normalize = NEST_VOCAB.copy(), 122, 'kana_phoneme', False
         special = ('<blank>',)
         frames = FrameMap(16000, 320, 320)
+    else:
+        raise ValueError(f'unsupported Karatimer model type: {kind}')
     return {'type': kind, 'name': 'Karatimer RomajiASR' if kind.endswith('romajiasr') else 'Karatimer NEST',
-            'version': '2.0', 'package_id': kind, 'vocabulary': vocab, 'blank': 0, 'columns': columns,
+            'version': '2.2.1', 'package_id': kind, 'vocabulary': vocab, 'blank': 0, 'columns': columns,
             'frames': frames, 'normalize': normalize, 'files': tuple(files), 'input_unit': unit,
             'special_tokens': special, 'supports_tone_digits': False,
             'supports_smart_extend': False, 'recommended_smart_extend': False}

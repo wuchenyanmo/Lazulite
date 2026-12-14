@@ -25,12 +25,13 @@ class EmissionsCache:
     original_duration: float
     special_tokens: tuple[str, ...] = ()
     input_unit: str = 'char'
+    input_resources: dict | None = None
 
 
 def save_emissions_cache(path, acoustic):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    metadata = {key: getattr(acoustic, key) for key in ('vocabulary', 'blank_id', 'original_duration', 'special_tokens')}
+    metadata = {key: getattr(acoustic, key) for key in ('vocabulary', 'blank_id', 'original_duration', 'special_tokens', 'input_resources')}
     metadata.update(frames=asdict(acoustic.frames), mapping=asdict(acoustic.mapping), input_unit=acoustic.input_unit)
     fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}-', dir=path.parent)
     try:
@@ -51,7 +52,8 @@ def load_emissions_cache(path):
         mapping['pieces'] = tuple(Piece(**piece) for piece in mapping['pieces'])
         return EmissionsCache(stored['log_probabilities'], metadata['vocabulary'], metadata['blank_id'],
                               FrameMap(**metadata['frames']), ConcatMap(**mapping),
-                              metadata['original_duration'], tuple(metadata['special_tokens']), metadata.get('input_unit', 'char'))
+                              metadata['original_duration'], tuple(metadata['special_tokens']),
+                              metadata.get('input_unit', 'char'), metadata.get('input_resources'))
 
 
 def _window(cache, start_ms, end_ms):
@@ -83,7 +85,7 @@ def _source_time(cache, frame):
 
 
 def _joined(values, input_unit):
-    return (' ' if input_unit in ('mora_token', 'kana_phoneme') else '').join(filter(None, values))
+    return (' ' if input_unit in ('mora_token', 'kana_phoneme', 'syllable_phoneme') else '').join(filter(None, values))
 
 
 def _greedy(cache, indices):
@@ -167,7 +169,8 @@ def score_candidates_in_window(cache, start_ms, end_ms, candidates, *, latin_nor
         request = JapaneseAlignmentRequest((JapaneseLine('candidate', reading, (
             JapaneseUnit('candidate', (0, len(reading)), reading, 'unknown', 'candidate'),)),))
         prepared = prepare_input(request, cache.vocabulary, cache.blank_id, cache.special_tokens,
-                                 InputOptions(latin_normalize, strip_tone_digits), input_unit=cache.input_unit)
+                                 InputOptions(latin_normalize, strip_tone_digits),
+                                 input_unit=cache.input_unit, resources=getattr(cache, 'input_resources', None))
         row['romaji'] = _joined(prepared['texts'].values(), cache.input_unit)
         if prepared['problems'] and any(problem != 'profile_hold' for problem in prepared['problems'].values()) or not prepared['tokens']:
             scores.append({**row, 'error': 'no_emittable_targets'})
