@@ -83,3 +83,32 @@ def test_backend_init_validates_model_family(tmp_path):
  (hf_dir / 'model.safetensors').write_bytes(b'stub')
  with pytest.raises(UnsupportedModel):
   MMSFABackend(NextFireConfig(hf_dir))
+
+
+def test_declared_models_reject_empty_weights_deduplicate_files_and_broken_symlinks(tmp_path):
+ mms_dir = tmp_path / 'mms_empty'
+ mms_dir.mkdir()
+ (mms_dir / 'model.pt').write_bytes(b'')
+ (mms_dir / 'alignment-model.json').write_text(json.dumps({'type': 'torchaudio-mms-fa', 'weights': 'model.pt'}))
+ with pytest.raises(ValueError, match=r'torchaudio-mms-fa.*model\.pt'):
+  describe_model(mms_dir)
+
+ w2v_dir = tmp_path / 'w2v'
+ w2v_dir.mkdir()
+ (w2v_dir / 'config.json').write_text(json.dumps({'model_type': 'wav2vec2', 'conv_kernel': [3], 'conv_stride': [2], 'pad_token_id': 0, 'vocab_size': 2}))
+ (w2v_dir / 'preprocessor_config.json').write_text(json.dumps({'feature_size': 1, 'sampling_rate': 16000, 'do_normalize': True}))
+ (w2v_dir / 'vocab.json').write_text('{"[PAD]":0,"a":1}')
+ (w2v_dir / 'model.safetensors').write_bytes(b'stub')
+ (w2v_dir / 'alignment-model.json').write_text(json.dumps({'type': 'wav2vec2-ctc', 'weights': 'model.safetensors'}))
+ info = describe_model(w2v_dir)
+ assert len(info['files']) == len(set(info['files']))
+
+ (w2v_dir / 'model.safetensors').write_bytes(b'')
+ with pytest.raises(ValueError, match=r'wav2vec2-ctc.*model\.safetensors'):
+  describe_model(w2v_dir)
+
+ (w2v_dir / 'model.safetensors').write_bytes(b'stub')
+ (w2v_dir / 'alignment-model.json').unlink()
+ (w2v_dir / 'alignment-model.json').symlink_to(tmp_path / 'missing-declaration.json')
+ with pytest.raises(OSError):
+  describe_model(w2v_dir)

@@ -17,7 +17,7 @@ class KaratimerRomajiBackend(NextFireBackend):
         class Reader(nn.Module):
             def __init__(reader):
                 super().__init__()
-                cfg = json.loads((self.config.model_path / 'config.json').read_text())
+                cfg = json.loads((self.config.model_path / 'config.json').read_text(encoding='utf-8'))
                 reader.encoder = HubertModel(HubertConfig(**cfg))
                 reader.tokens = nn.Linear(768, 161)
                 reader.voice = voice_head(768)
@@ -40,6 +40,9 @@ class KaratimerRomajiBackend(NextFireBackend):
     def emissions(self, audio, *, cancel=None, event_sink=None):
         if audio.sample_rate != 16000 or audio.samples.shape[0] != 1:
             raise ValueError('Karatimer RomajiASR requires 16 kHz mono')
+        if self.frames.count(audio.samples.shape[1]) == 0:
+            self.timing_evidence = {'voice': np.empty((0, 2), np.float32)}
+            return np.empty((0, self.vocabulary_size), np.float32)
         if self._model is None:
             import torch
             from lazulite._runtime import preserve_random_state
@@ -97,6 +100,14 @@ class KaratimerNestBackend(NextFireBackend):
     def emissions(self, audio, *, cancel=None, event_sink=None):
         if audio.sample_rate != 16000 or audio.samples.shape[0] != 1:
             raise ValueError('Karatimer NEST requires 16 kHz mono')
+        if self.frames.count(audio.samples.shape[1]) == 0:
+            self.timing_evidence = {
+                'voice': np.empty((0, 2), np.float32),
+                'vowels': np.empty((0, 8), np.float32),
+                'kana': np.empty((0, 83), np.float32),
+                'english': np.empty((0, 40), np.float32),
+            }
+            return np.empty((0, self.vocabulary_size), np.float32)
         import torch
         if self._model is None:
             from lazulite._runtime import preserve_random_state

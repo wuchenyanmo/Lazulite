@@ -8,11 +8,11 @@ NEST_VOCAB = {'<blank>': 0, **{c: i for i, c in enumerate(KANA, 1)},
 
 
 def describe_karatimer(path, declaration):
-    from .backend import contained_file, _object_file
+    from .backend import contained_file, _object_file, require_nonempty_weights
     kind = declaration['type']
     if declaration.get('version') != '2.0':
         raise ValueError(f'{kind}: expected upstream version 2.0')
-    weights = contained_file(path, declaration.get('weights'))
+    weights = require_nonempty_weights(contained_file(path, declaration.get('weights')), kind)
     files = [path / 'alignment-model.json', weights]
     if kind == 'karatimer-romajiasr':
         # Same HuBERT layout and vocabulary; the split checkpoint has its own loader.

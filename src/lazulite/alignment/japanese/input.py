@@ -37,7 +37,7 @@ def reading_pieces(reading, options=InputOptions(), *, input_unit='char'):
 
     def separates(index):
         char = reading[index]
-        if input_unit == 'mora_token' and char in "'’" and 0 < index < len(reading)-1:
+        if input_unit in ('mora_token', 'kana_phoneme') and char in "'’" and 0 < index < len(reading)-1:
             left, right = reading[index-1], reading[index+1]
             if left.isascii() and left.isalpha() and right.isascii() and right.isalpha():
                 return False

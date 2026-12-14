@@ -202,3 +202,145 @@ def test_start_correction_keeps_adjacent_first_tokens_disjoint():
     axis=singing_timings({'a':(0,20),'b':(20,40)}, {'a':'line','b':'line'}, [(0,100)],np.ones((5,2),np.float32)*.8,romaji=True)
     assert axis['a'][0] == 0 and axis['b'][0] == 10
     assert axis['a'][0] < axis['a'][1] <= axis['b'][0] < axis['b'][1]
+
+
+def test_nest_english_contractions_keep_straight_and_curly_apostrophes(tmp_path):
+    import gzip
+    from lazulite.alignment.japanese.karatimer_metadata import NEST_VOCAB
+    from lazulite.alignment.japanese.input import prepare_input
+    from lazulite.models.japanese import JapaneseAlignmentRequest, JapaneseLine, JapaneseUnit
+    resource = tmp_path / 'english.tsv.gz'
+    with gzip.open(resource, 'wt', encoding='utf-8') as stream:
+        stream.write("don't\tD OW N T\ni'm\tAY M\nit's\tIH T S\n")
+    readings = ["don't", "don’t", "I'm", "it's"]
+    request = JapaneseAlignmentRequest((JapaneseLine('l', 'line', tuple(
+        JapaneseUnit(str(i), (i, i + 1), text, 'unknown', 'body') for i, text in enumerate(readings))),))
+    value = prepare_input(request, NEST_VOCAB, 0, ('<blank>',), input_unit='kana_phoneme',
+                          resources={'english': str(resource)})
+    assert value['problems'] == {}
+    assert set(value['origins']) == {'0', '1', '2', '3'}
+    assert value['texts'] == {'0': 'D OW N T', '1': 'D OW N T', '2': 'AY M', '3': 'IH T S'}
+    r0, r1 = value['ranges']['0'], value['ranges']['1']
+    assert value['tokens'][slice(*r0)] == value['tokens'][slice(*r1)]
+
+
+def test_karatimer_rejects_zero_byte_weights(tmp_path):
+    romaji = romaji_package(tmp_path / 'romaji')
+    (romaji / 'model.safetensors').write_bytes(b'')
+    with pytest.raises(ValueError, match=r'karatimer-romajiasr.*model\.safetensors'):
+        describe_model(romaji)
+
+    nest = tmp_path / 'nest'
+    nest.mkdir()
+    (nest / 'model.safetensors').write_bytes(b'')
+    (nest / 'english.tsv.gz').write_bytes(__import__('gzip').compress(b'love\tL AH V\n'))
+    (nest / 'alignment-model.json').write_text(json.dumps({'type': 'karatimer-nest', 'version': '2.0', 'weights': 'model.safetensors'}))
+    with pytest.raises(ValueError, match=r'karatimer-nest.*model\.safetensors'):
+        describe_model(nest)
+
+
+def test_karatimer_short_and_empty_audio_early_return_without_loading_weights(tmp_path, monkeypatch):
+    import numpy as np
+    from lazulite.alignment.japanese.backend import open_backend
+    from lazulite.models.audio import AudioBuffer
+
+    romaji = open_backend(romaji_package(tmp_path / 'romaji'))
+    monkeypatch.setattr(romaji, '_load_model', lambda *_: (_ for _ in ()).throw(AssertionError('loaded romaji weights')))
+    for n in (0, 399):
+        lp = romaji.emissions(AudioBuffer(np.zeros((1, n), np.float32), 16000, 'short'))
+        assert lp.shape == (0, 161) and lp.dtype == np.float32
+        assert romaji.timing_evidence['voice'].shape == (0, 2)
+        assert romaji._model is None
+
+    nest_dir = tmp_path / 'nest'
+    nest_dir.mkdir()
+    (nest_dir / 'model.safetensors').write_bytes(b'opaque')
+    (nest_dir / 'english.tsv.gz').write_bytes(__import__('gzip').compress(b'love\tL AH V\n'))
+    (nest_dir / 'alignment-model.json').write_text(json.dumps({'type': 'karatimer-nest', 'version': '2.0', 'weights': 'model.safetensors'}))
+    nest = open_backend(nest_dir)
+    monkeypatch.setattr(nest, '_load_model', lambda *_: (_ for _ in ()).throw(AssertionError('loaded nest weights')))
+    for n in (0, 319):
+        lp = nest.emissions(AudioBuffer(np.zeros((1, n), np.float32), 16000, 'short'))
+        assert lp.shape == (0, 122) and lp.dtype == np.float32
+        assert {k: v.shape for k, v in nest.timing_evidence.items()} == {
+            'voice': (0, 2), 'vowels': (0, 8), 'kana': (0, 83), 'english': (0, 40)}
+        assert nest._model is None
+
+
+def test_nest_rejects_candidate_phonetic_scoring():
+    import numpy as np
+    from lazulite.alignment.japanese.karatimer_metadata import NEST_VOCAB
+    from lazulite.alignment.japanese.phonetics import score_candidates_in_window
+    from lazulite.alignment.japanese.stages import AcousticResult, FrameMap
+    from lazulite.audio.concat import ConcatMap, Piece
+    probs = np.full((5, 122), 1 / 122, dtype=np.float32)
+    acoustic = AcousticResult(
+        np.log(probs), NEST_VOCAB, 0, FrameMap(16000, 320, 320),
+        ConcatMap(16000, 1600, (Piece(0, 1600, 0, 1600),)), .1,
+        description={'backend': {'adapter': 'karatimer-nest', 'input_unit': 'kana_phoneme'}},
+    )
+    with pytest.raises(ValueError, match='kana_phoneme'):
+        score_candidates_in_window(acoustic, 0, 100, [{'reading': 'あ'}])
+
+
+def test_singing_timings_nest_english_keeps_monotonic_bounds_and_segment_cap():
+    import numpy as np
+    from lazulite.alignment.japanese.karatimer_timing import singing_timings
+    voice = np.zeros((30, 2), np.float32)
+    vowels = np.zeros((30, 8), np.float32)
+    result = singing_timings(
+        {'a': (110, 150), 'b': (110, 220)},
+        {'a': 'l', 'b': 'l'},
+        [(110, 200), (500, 600)],
+        voice,
+        vowels=vowels,
+        texts={'a': 'AY M', 'b': 'IH T S'},
+    )
+    assert result['a'][0] == 110
+    assert result['b'][0] == 120
+    assert result['b'][1] <= 200
+
+    empty_seg = singing_timings({'u': (100, 160)}, {'u': 'l'}, [], voice, romaji=True)
+    assert 100 <= empty_seg['u'][0] < empty_seg['u'][1] <= 600
+
+
+def test_romaji_completion_units_do_not_enter_singing_head():
+    import numpy as np
+    from lazulite.alignment.japanese.karatimer_timing import native_object_timings
+    from lazulite.alignment.japanese.run import JapaneseConfig, decode_japanese, finalize_japanese
+    from lazulite.alignment.japanese.stages import AcousticResult, FrameMap
+    from lazulite.audio.concat import ConcatMap, Piece
+    from lazulite.models.japanese import JapaneseAlignmentRequest, JapaneseLine, JapaneseUnit
+
+    probs = np.tile([.98, .01, .01], (20, 1)).astype(np.float32)
+    probs[5] = [.01, .98, .01]
+    probs[15] = [.01, .01, .98]
+    evidence = {'voice': np.ones((20, 2), np.float32) * .8}
+    acoustic = AcousticResult(
+        np.log(probs), {'<blank>': 0, 'a': 1, 'i': 2}, 0, FrameMap(16000, 320, 400),
+        ConcatMap(16000, 6400, (Piece(0, 6400, 0, 6400),)), .4,
+        description={'backend': {'adapter': 'karatimer-romajiasr', 'input_unit': 'mora_token'}},
+        timing_evidence=evidence, timing_segments=((0., .4),),
+    )
+    request = JapaneseAlignmentRequest((JapaneseLine('line', 'a漢i', (
+        JapaneseUnit('u0', (0, 1), 'a', 'unknown', 'body'),
+        JapaneseUnit('u1', (1, 2), '漢', 'unknown', 'body'),
+        JapaneseUnit('u2', (2, 3), 'i', 'unknown', 'body'),
+    )),))
+    decoded = decode_japanese(acoustic, request, config=JapaneseConfig(hint_mode='off', latin_normalize=False))
+    result = finalize_japanese(decoded, completion=True)
+    u0, u1, u2 = result.units
+    assert u0.proposed_timing.start.source == 'model_singing_head'
+    assert u2.proposed_timing.start.source == 'model_singing_head'
+    assert u1.raw_timing.start is None and u1.raw_timing.end is None
+    assert u1.proposed_timing.start.source == 'interpolated'
+    assert u1.proposed_timing.end.source == 'interpolated'
+
+    direct = native_object_timings(
+        {'u0': {'start': {'time': .1}, 'end': {'time': .12}},
+         'u1': {'start': {'time': .2, 'source': 'interpolated'}, 'end': {'time': .28, 'source': 'interpolated'}}},
+        [{'object_id': 'u0', 'unit_id': 'u0', 'line_id': 'line'},
+         {'object_id': 'u1', 'unit_id': 'u1', 'line_id': 'line'}],
+        decoded, result, segments=[type('Seg', (), {'core_start': 0., 'core_end': .4})()],
+    )
+    assert set(direct) == {'u0'}

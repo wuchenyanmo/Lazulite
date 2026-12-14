@@ -153,6 +153,8 @@ def summarize_alignment_phonetics(acoustic, decoded, result, *, padding_ms=200):
 
 
 def score_candidates_in_window(cache, start_ms, end_ms, candidates, *, latin_normalize=True, strip_tone_digits=False):
+    if cache.input_unit == 'kana_phoneme':
+        raise ValueError('candidate pronunciation scoring is not supported for kana_phoneme (Karatimer NEST) models')
     indices, _ = _window(cache, start_ms, end_ms)
     lp = cache.log_probabilities[indices].astype(np.float32)
     scores = []

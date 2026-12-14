@@ -33,12 +33,13 @@ def singing_timings(raw, line_ids, segments, voice, *, romaji=False, vowels=None
                           b if romaji or english else max(a + 1, b - 10))
     active, ending = voice.T
     result, previous_vowel = {}, 1
+    end_limit = segments[-1][1] if segments else len(voice) * 20
     for i, key in enumerate(rows):
         a, b = corrected[key]
         nxt = rows[i + 1] if i + 1 < len(rows) else None
-        follow = corrected[nxt][0] if nxt else segments[-1][1]
+        follow = corrected[nxt][0] if nxt else end_limit
         same = nxt is not None and line_ids[nxt] == line_ids[key]
-        cap = min(follow, next((hi for _, hi in segments if hi >= b), segments[-1][1]))
+        cap = min(follow, next((hi for lo, hi in segments if lo <= a < hi), end_limit))
         english, vowel = False, 0
         if vowels is not None:
             text = (texts or {})[key]
@@ -49,9 +50,6 @@ def singing_timings(raw, line_ids, segments, voice, *, romaji=False, vowels=None
                 vowel = previous_vowel if char == 'ー' else VOWELS.get(char, 0)
                 if vowel > 0:
                     previous_vowel = vowel
-            # NEST has no fixed Japanese start lag on English targets.
-            if english:
-                a = raw[key][0]
         close = b
         if same and follow - b <= 220:
             close = follow
@@ -100,11 +98,11 @@ def native_object_timings(timings, mapping, decoded, result, *, segments):
         return timings
     evidence = original_evidence(decoded)
     segments = [(round(s.core_start * 1000), round(s.core_end * 1000)) for s in segments]
+    raw_units = {u.unit_id: (round(u.raw_timing.start.time * 1000), round(u.raw_timing.end.time * 1000))
+                 for u in result.units if u.raw_timing.start and u.raw_timing.end and not u.crosses_removed_gap}
     if kind == 'karatimer-nest':
-        raw = {u.unit_id: (round(u.raw_timing.start.time * 1000), round(u.raw_timing.end.time * 1000))
-               for u in result.units if u.raw_timing.start and u.raw_timing.end and not u.crosses_removed_gap}
         lines = {u.unit_id: u.line_id for u in result.units}
-        intervals = singing_timings(raw, lines, segments, evidence['voice'], vowels=evidence['vowels'], texts=decoded.texts)
+        intervals = singing_timings(raw_units, lines, segments, evidence['voice'], vowels=evidence['vowels'], texts=decoded.texts)
         corrected = {}
         for item in mapping:
             if item['unit_id'] in intervals:
@@ -112,9 +110,15 @@ def native_object_timings(timings, mapping, decoded, result, *, segments):
                 old = corrected.get(item['object_id'], (a, b))
                 corrected[item['object_id']] = (min(a, old[0]), max(b, old[1]))
     else:
-        raw = {key: (round(value['start']['time'] * 1000), round(value['end']['time'] * 1000))
-               for key, value in timings.items() if value['start'] and value['end']}
-        lines = {m['object_id']: m['line_id'] for m in mapping}
+        raw, lines = {}, {}
+        for item in mapping:
+            uid = item['unit_id']
+            key = item['object_id']
+            if uid in raw_units and key in timings and timings[key]['start'] and timings[key]['end']:
+                a, b = raw_units[uid]
+                old = raw.get(key, (a, b))
+                raw[key] = (min(a, old[0]), max(b, old[1]))
+                lines[key] = item['line_id']
         corrected = singing_timings(raw, lines, segments, evidence['voice'], romaji=True)
     return {key: {'start': {'time': a / 1000, 'source': 'model_singing_head'},
                   'end': {'time': b / 1000, 'source': 'model_singing_head'}} for key, (a, b) in corrected.items()}
@@ -129,12 +133,14 @@ def finalize_native_units(decoded, units):
     mapping = [{'object_id': groups[u.unit_id], 'unit_id': u.unit_id, 'line_id': u.line_id} for u in units]
     timing = {}
     members = {}
+    raw_ids = set()
     for u in units:
-        if u.proposed_timing.start is None or u.proposed_timing.end is None:
+        if u.raw_timing.start is None or u.raw_timing.end is None or u.crosses_removed_gap:
             continue
+        raw_ids.add(u.unit_id)
         key = groups[u.unit_id]
         members.setdefault(key, []).append(u.unit_id)
-        a, b = u.proposed_timing.start.time, u.proposed_timing.end.time
+        a, b = u.raw_timing.start.time, u.raw_timing.end.time
         old = timing.get(key)
         timing[key] = {'start': {'time': min(a, old['start']['time']) if old else a},
                        'end': {'time': max(b, old['end']['time']) if old else b}}
@@ -142,14 +148,17 @@ def finalize_native_units(decoded, units):
                                   segments=[SimpleNamespace(core_start=a,core_end=b) for a,b in decoded.timing_segments])
     output = []
     for u in units:
+        if u.unit_id not in raw_ids:
+            output.append(u)
+            continue
         key = groups[u.unit_id]
         if key not in result or u.unit_id not in members.get(key, ()):
             output.append(replace(u, proposed_timing=Timing()))
             continue
         a, b = (result[key][side]['time'] for side in ('start','end'))
         first, last = members[key][0], members[key][-1]
-        start = a if u.unit_id == first else max(a, min(b - .001, u.proposed_timing.start.time))
-        end = b if u.unit_id == last else min(b, max(a + .001, u.proposed_timing.end.time))
+        start = a if u.unit_id == first else max(a, min(b - .001, u.raw_timing.start.time))
+        end = b if u.unit_id == last else min(b, max(a + .001, u.raw_timing.end.time))
         start = min(start, end - .001)
         output.append(replace(u, proposed_timing=Timing(Endpoint(start,'model_singing_head',(key,)),Endpoint(end,'model_singing_head',(key,)))))
     return tuple(output)

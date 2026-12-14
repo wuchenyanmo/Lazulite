@@ -68,9 +68,13 @@ def _inspect_hf(path):
     if not hubert:
         names += ('preprocessor_config.json', 'processor_config.json', 'added_tokens.json')
     files = [path/name for name in names if (path/name).is_file()]
+    label = 'hubert-mora-ctc' if hubert else 'wav2vec2-ctc'
     for file in tuple(files):
-        if file.name.endswith('.index.json'):
-            files.extend(contained_file(path, shard) for shard in _shards(file))
+        if file.name in ('model.safetensors', 'pytorch_model.bin'):
+            require_nonempty_weights(file, label)
+        elif file.name.endswith('.index.json'):
+            shards = [require_nonempty_weights(contained_file(path, shard), label) for shard in _shards(file)]
+            files.extend(shards)
     special = mora_special if hubert else tuple(k for k in vocab if len(k) != 1 or k == '|')
     return vocab, blank, columns, frames, pre['do_normalize'], tuple(files), family, special
 
@@ -188,25 +192,32 @@ def contained_file(root, name):
     return file
 
 
+def require_nonempty_weights(file, label='model'):
+    if file.stat().st_size <= 0:
+        raise ValueError(f'{label}: empty model weights file: {file.name}')
+    return file
+
+
 def describe_model(path):
     """Inspect one supported model directory without loading weights or devices."""
     path = Path(path).resolve()
     declaration = path / 'alignment-model.json'
-    if declaration.is_file():
+    if declaration.exists() or declaration.is_symlink():
         value = _object_file(declaration)
         if value.get('type') in ('karatimer-romajiasr', 'karatimer-nest'):
             from .karatimer_metadata import describe_karatimer
             return describe_karatimer(path, value)
+        label = f"{value.get('type')} ({value['package_id']})" if value.get('package_id') else str(value.get('type'))
         if value.get('type') == 'wav2vec2-ctc':
             info = _describe_hf(path)
             if info['type'] != 'wav2vec2-ctc':
                 raise ValueError('declared Wav2Vec2 model has a different architecture')
-            weights = contained_file(path, value.get('weights'))
-            return {**info, 'files': (*info['files'], declaration, weights),
+            weights = require_nonempty_weights(contained_file(path, value.get('weights')), label)
+            return {**info, 'files': tuple(dict.fromkeys((*info['files'], declaration, weights))),
                     'package_id': value.get('package_id'), 'version': value.get('version')}
         if value.get('type') != 'torchaudio-mms-fa':
             raise ValueError(f"unsupported declared alignment model type: {value.get('type')}")
-        weights = contained_file(path, value.get('weights'))
+        weights = require_nonempty_weights(contained_file(path, value.get('weights')), label)
         return {'type': 'torchaudio-mms-fa', 'vocabulary': MMS_VOCAB.copy(), 'blank': 0,
                 'columns': 28, 'frames': FrameMap(16000, 320, 400), 'normalize': True,
                 'files': (declaration, weights), 'input_unit': 'char', 'special_tokens': (),
