@@ -14,7 +14,7 @@ def _mapping(value):
 
 def write_acoustic(path, result):
     metadata={k:getattr(result,k) for k in ('vocabulary','blank_id','original_duration','description','special_tokens','input_resources','timing_segments')}
-    metadata.update(schema='lazulite-acoustic-v1',frames=asdict(result.frames),mapping=asdict(result.mapping),
+    metadata.update(schema='lazulite-acoustic-v2',frames=asdict(result.frames),mapping=asdict(result.mapping),
                     timing_keys=list(result.timing_evidence or {}),rest_present=result.rest is not None,numerical_definition='normalized natural log probabilities')
     with Path(path).open('wb') as stream:
         np.savez(stream,metadata=np.asarray(json.dumps(metadata,allow_nan=False)),
@@ -25,7 +25,7 @@ def write_acoustic(path, result):
 def read_acoustic(path):
     with np.load(path,allow_pickle=False) as data:
         value=json.loads(str(data['metadata']))
-        if value['schema']!='lazulite-acoustic-v1' or value['numerical_definition']!='normalized natural log probabilities':
+        if value['schema']!='lazulite-acoustic-v2' or value['numerical_definition']!='normalized natural log probabilities':
             raise ValueError('unsupported acoustic format')
         return AcousticResult(data['log_probabilities'],value['vocabulary'],value['blank_id'],FrameMap(**value['frames']),
             _mapping(value['mapping']),value['original_duration'],data['rest'] if value['rest_present'] else None,
@@ -38,12 +38,12 @@ def write_decode(path, result):
     value = asdict(result)
     if result.timing_evidence is not None:
         value['timing_evidence'] = {key:array.tolist() for key,array in result.timing_evidence.items()}
-    Path(path).write_text(json.dumps({'schema':'lazulite-decode-v1',**value},ensure_ascii=False,allow_nan=False),encoding='utf-8')
+    Path(path).write_text(json.dumps({'schema':'lazulite-decode-v2',**value},ensure_ascii=False,allow_nan=False),encoding='utf-8')
 
 
 def read_decode(path):
     v=json.loads(Path(path).read_text('utf-8'))
-    if v.pop('schema')!='lazulite-decode-v1': raise ValueError('unsupported decode format')
+    if v.pop('schema')!='lazulite-decode-v2': raise ValueError('unsupported decode format')
     if v['execution']['input'] != v['request']:
         raise ValueError('decoded execution and target request differ')
     v['request']=JapaneseAlignmentRequest.from_dict({'schema':'lazulite-japanese-request-v1',**v['request']})

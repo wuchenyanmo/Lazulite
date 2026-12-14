@@ -31,7 +31,11 @@ def describe_karatimer(path, declaration):
         special = ('<blank>', '<unk>', 'SOS', 'EOS')
         frames = FrameMap(16000, 320, 400)
     else:
-        files.append(contained_file(path, 'english.tsv.gz'))
+        english = contained_file(path, 'english.tsv.gz')
+        with english.open('rb') as stream:
+            if stream.read(2) != b'\x1f\x8b':
+                raise ValueError('karatimer-nest: english.tsv.gz is not a gzip pronunciation resource')
+        files.append(english)
         vocab, columns, unit, normalize = NEST_VOCAB.copy(), 122, 'kana_phoneme', False
         special = ('<blank>',)
         frames = FrameMap(16000, 320, 320)

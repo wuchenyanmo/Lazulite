@@ -23,10 +23,13 @@ def singing_timings(raw, line_ids, segments, voice, *, romaji=False, vowels=None
     """Milliseconds in/out; corrected starts never alter the original CTC tail anchor."""
     rows = list(raw)
     corrected = {}
+    previous_start = -10
     for key, (a, b) in raw.items():
         lower = next((lo for lo, hi in segments if lo <= a < hi), a)
         english = texts is not None and bool(texts[key]) and texts[key].split()[-1].isascii()
-        corrected[key] = (max(lower, a - (20 if romaji else 0 if english else 10)),
+        start = max(previous_start + 10, lower, a - (20 if romaji else 0 if english else 10))
+        previous_start = start
+        corrected[key] = (start,
                           b if romaji or english else max(a + 1, b - 10))
     active, ending = voice.T
     result, previous_vowel = {}, 1
@@ -54,7 +57,7 @@ def singing_timings(raw, line_ids, segments, voice, *, romaji=False, vowels=None
             close = follow
         elif cap > b:
             first = round(b / 20)
-            limit = min(len(active), round(cap / 20))
+            limit = min(len(active), round(follow / 20))
             stop = min(limit, first + 400)
             threshold = .55 if same else .65
             local = active[max(0, first - 1):max(first + 1, min(stop, first + 5))]

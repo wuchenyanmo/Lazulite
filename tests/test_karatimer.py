@@ -33,7 +33,7 @@ def test_nest_is_independent_and_declared_errors_do_not_fall_through(tmp_path):
     (tmp_path / 'model.safetensors').write_bytes(b'opaque')
     with pytest.raises(ValueError, match='english.tsv.gz'):
         describe_model(tmp_path)
-    (tmp_path / 'english.tsv.gz').write_bytes(b'opaque')
+    (tmp_path / 'english.tsv.gz').write_bytes(__import__('gzip').compress(b'love\tL AH V\n'))
     info = describe_model(tmp_path)
     assert len(info['vocabulary']) == info['columns'] == 122
     assert info['vocabulary']['AA'] == 83 and info['input_unit'] == 'kana_phoneme'
@@ -118,7 +118,7 @@ def test_nest_stitch_averages_overlapping_final_windows(tmp_path):
     from lazulite.alignment.japanese.backend import open_backend
     from lazulite.models.audio import AudioBuffer
     (tmp_path/'model.safetensors').write_bytes(b'opaque')
-    (tmp_path/'english.tsv.gz').write_bytes(b'opaque')
+    (tmp_path/'english.tsv.gz').write_bytes(__import__('gzip').compress(b'love\tL AH V\n'))
     (tmp_path/'alignment-model.json').write_text('{"type":"karatimer-nest","version":"2.0","weights":"model.safetensors"}')
     backend = open_backend(tmp_path)
     class Reader:
@@ -162,3 +162,11 @@ def test_native_tail_survives_stage_files_and_preserves_ctc_trace(tmp_path):
     assert finalize_japanese(decode_japanese(read_acoustic(tmp_path/'acoustic.npz'),req,config=config)) == result
     write_decode(tmp_path/'decoded.json',decoded)
     assert finalize_japanese(read_decode(tmp_path/'decoded.json')) == result
+
+
+def test_start_correction_keeps_adjacent_first_tokens_disjoint():
+    import numpy as np
+    from lazulite.alignment.japanese.karatimer_timing import singing_timings
+    axis=singing_timings({'a':(0,20),'b':(20,40)}, {'a':'line','b':'line'}, [(0,100)],np.ones((5,2),np.float32)*.8,romaji=True)
+    assert axis['a'][0] == 0 and axis['b'][0] == 10
+    assert axis['a'][0] < axis['a'][1] <= axis['b'][0] < axis['b'][1]
