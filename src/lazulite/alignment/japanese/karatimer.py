@@ -85,6 +85,9 @@ class KaratimerNestBackend(NextFireBackend):
             model = MainReader()
         model.load_state_dict(load_file(str(self._files[1])), strict=True, assign=True)
         model.encoder.register_buffer('positions', relative_positions(), persistent=False)
+        # Released encoder weights use bfloat16; only CUDA runs under autocast.
+        if torch.device(self.config.device).type != 'cuda':
+            model = model.float()
         return model.requires_grad_(False)
 
     @property

@@ -137,6 +137,38 @@ def test_nest_stitch_averages_overlapping_final_windows(tmp_path):
     backend.close()
 
 
+def test_nest_cpu_load_converts_released_bfloat16_weights(tmp_path, monkeypatch):
+    import numpy as np
+    import torch
+    import safetensors.torch
+    from lazulite.alignment.japanese import karatimer_network
+    from lazulite.alignment.japanese.backend import open_backend
+    from lazulite.models.audio import AudioBuffer
+    (tmp_path/'model.safetensors').write_bytes(b'opaque')
+    (tmp_path/'english.tsv.gz').write_bytes(__import__('gzip').compress(b'love\tL AH V\n'))
+    (tmp_path/'alignment-model.json').write_text('{"type":"karatimer-nest","version":"2.0","weights":"model.safetensors"}')
+    class Reader(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.encoder = torch.nn.Conv1d(1, 1, 1)
+        def forward(self, clips, device, dtype):
+            # Float input meets the actual assigned checkpoint parameters.
+            value = self.encoder(torch.from_numpy(clips[0]).to(device)[None,None,:])
+            n = len(clips[0]) // 320
+            return tuple(value.mean().expand(1,n,size) for size in (83,40,3,8))
+    checkpoint = Reader().bfloat16().state_dict()
+    monkeypatch.setattr(karatimer_network, 'MainReader', Reader)
+    monkeypatch.setattr(karatimer_network, 'relative_positions', lambda: torch.zeros(1))
+    monkeypatch.setattr(safetensors.torch, 'load_file', lambda path: checkpoint)
+    backend = open_backend(tmp_path, 'cpu')
+    try:
+        lp = backend.emissions(AudioBuffer(np.zeros((1,16000),np.float32),16000,'test'))
+        assert lp.shape == (50,122) and np.isfinite(lp).all()
+        assert all(p.dtype == torch.float32 for p in backend._model.parameters())
+    finally:
+        backend.close()
+
+
 def test_native_tail_survives_stage_files_and_preserves_ctc_trace(tmp_path):
     import numpy as np
     from lazulite.alignment.japanese.stages import AcousticResult, FrameMap
