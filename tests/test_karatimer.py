@@ -203,7 +203,7 @@ def test_romaji_v221_candidate_phonetic_scoring(tmp_path):
 
 def test_romaji_ctc_and_singing_head_share_one_encoding(tmp_path):
     import numpy as np
-    import torch
+    torch = pytest.importorskip('torch')
     from types import SimpleNamespace
     from lazulite.alignment.japanese.backend import open_backend
     from lazulite.models.audio import AudioBuffer
@@ -235,9 +235,10 @@ def test_romaji_ctc_and_singing_head_share_one_encoding(tmp_path):
 
 def test_romaji_v221_cpu_load_matches_upstream_layout(tmp_path, monkeypatch):
     import numpy as np
-    import torch
-    import safetensors.torch
-    from transformers import HubertConfig, HubertModel
+    torch = pytest.importorskip('torch')
+    safetensors_torch = pytest.importorskip('safetensors.torch')
+    transformers = pytest.importorskip('transformers')
+    HubertConfig, HubertModel = transformers.HubertConfig, transformers.HubertModel
     from lazulite.alignment.japanese.backend import open_backend
     from lazulite.alignment.japanese.karatimer_network import english_head, voice_head
     from lazulite.models.audio import AudioBuffer
@@ -257,7 +258,7 @@ def test_romaji_v221_cpu_load_matches_upstream_layout(tmp_path, monkeypatch):
     ref.voice = voice_head(768)
     ref.english = english_head(768)
     state = {k: v.bfloat16() for k, v in ref.state_dict().items() if k != 'encoder.masked_spec_embed'}
-    monkeypatch.setattr(safetensors.torch, 'load_file', lambda *_: state)
+    monkeypatch.setattr(safetensors_torch, 'load_file', lambda *_: state)
 
     backend = open_backend(path, 'cpu')
     try:
@@ -275,7 +276,7 @@ def test_romaji_v221_cpu_load_matches_upstream_layout(tmp_path, monkeypatch):
 
 def test_nest_stitch_averages_overlapping_final_windows(tmp_path):
     import numpy as np
-    import torch
+    torch = pytest.importorskip('torch')
     from lazulite.alignment.japanese.backend import open_backend
     from lazulite.models.audio import AudioBuffer
     nest_package(tmp_path)
@@ -305,8 +306,9 @@ def test_nest_stitch_averages_overlapping_final_windows(tmp_path):
 
 def test_nest_cpu_load_converts_released_bfloat16_weights(tmp_path, monkeypatch):
     import numpy as np
-    import torch
-    import safetensors.torch
+    torch = pytest.importorskip('torch')
+    pytest.importorskip('torchaudio')
+    safetensors_torch = pytest.importorskip('safetensors.torch')
     from lazulite.alignment.japanese import karatimer_network
     from lazulite.alignment.japanese.backend import open_backend
     from lazulite.models.audio import AudioBuffer
@@ -330,7 +332,7 @@ def test_nest_cpu_load_converts_released_bfloat16_weights(tmp_path, monkeypatch)
     checkpoint = Reader().bfloat16().state_dict()
     monkeypatch.setattr(karatimer_network, 'MainReader', Reader)
     monkeypatch.setattr(karatimer_network, 'relative_positions', lambda: torch.zeros(1))
-    monkeypatch.setattr(safetensors.torch, 'load_file', lambda path: checkpoint)
+    monkeypatch.setattr(safetensors_torch, 'load_file', lambda path: checkpoint)
     backend = open_backend(tmp_path, 'cpu')
     try:
         lp = backend.emissions(AudioBuffer(np.zeros((1, 16000), np.float32), 16000, 'test'))
@@ -344,7 +346,7 @@ def test_nest_cpu_load_converts_released_bfloat16_weights(tmp_path, monkeypatch)
 
 
 def test_nest_main_reader_v221_buffers_and_subsample_layout():
-    import torch
+    torch = pytest.importorskip('torch')
     from lazulite.alignment.japanese.karatimer_network import MainReader
 
     reader = MainReader()
